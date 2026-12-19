@@ -1,5 +1,5 @@
-import { staffSections } from '../staff-permissions.mjs';
-import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from '../indian-phone.mjs';
+import { staffSections } from './shared/staff-permissions.mjs';
+import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from './shared/indian-phone.mjs';
 import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import express from 'express';

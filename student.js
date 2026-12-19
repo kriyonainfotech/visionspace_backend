@@ -1,11 +1,11 @@
 import { registerOwnerLibrary, registerPublicLibrary } from './public-library.js';
 import { financePayments, registerFinance } from './finance.js';
-import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from '../indian-phone.mjs';
+import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from './shared/indian-phone.mjs';
 import { registerWhatsAppSettings, startWhatsAppReminders, whatsappSettings } from './whatsapp.js';
 import { createHash, randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
-import { bookingsOverlap, dayMs, fullDayShift, shiftDateAt, validShiftTime as validTime } from '../booking-times.mjs';
-import { defaultSeatFloor, seatKey, seatMapPosition } from '../seat-identity.mjs';
+import { bookingsOverlap, dayMs, fullDayShift, shiftDateAt, validShiftTime as validTime } from './shared/booking-times.mjs';
+import { defaultSeatFloor, seatKey, seatMapPosition } from './shared/seat-identity.mjs';
 
 const paymentSchema = new mongoose.Schema({
   amountPaise: Number,

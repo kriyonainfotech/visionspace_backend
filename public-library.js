@@ -1,6 +1,6 @@
 import express from 'express';
 import mongoose from 'mongoose';
-import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from '../indian-phone.mjs';
+import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from './shared/indian-phone.mjs';
 
 const settingsId = 'public-library';
 const photoSlots = ['hero', 'second', 'third'];
