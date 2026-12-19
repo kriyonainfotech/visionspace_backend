@@ -8,7 +8,7 @@ const port = Number(process.env.PORT ?? 3000);
 const mongoUri = process.env.MONGODB_URI;
 registerAuth(app);
 
-app.get('/api/health', (_request, response) => {
+app.get(['/', '/api/health'], (_request, response) => {
   const connected = mongoose.connection.readyState === 1;
   response.json({ api: 'online', database: connected ? 'connected' : 'disconnected' });
 });
