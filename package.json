@@ -1,0 +1,13 @@
+{
+  "name": "vision-space-backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node --env-file-if-exists=.env --watch server.js",
+    "start": "node --env-file-if-exists=.env server.js"
+  },
+  "dependencies": {
+    "express": "^5.2.0",
+    "mongoose": "^9.11.0"
+  }
+}
