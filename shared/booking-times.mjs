@@ -30,13 +30,15 @@ export function bookingsOverlap(first, firstTiming, second, secondTiming) {
   const secondStart = Date.parse(second.validFrom);
   const secondEnd = Date.parse(second.validUntil);
   const sameDate = firstStart <= secondEnd && secondStart <= firstEnd;
-  if (sameDate && (first.shift === second.shift || first.shift === fullDayShift || second.shift === fullDayShift)) {
+  if (sameDate && (first.shift === fullDayShift || second.shift === fullDayShift)) {
     return true;
   }
 
   const firstHours = shiftHours(first.shift, firstTiming);
   const secondHours = shiftHours(second.shift, secondTiming);
-  if (!firstHours || !secondHours) return false;
+  if (!firstHours || !secondHours) {
+    return sameDate && first.shift === second.shift;
+  }
 
   // Each shift repeats daily and can extend into the following calendar date.
   return [-1, 0, 1].some((offset) => {

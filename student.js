@@ -1,8 +1,10 @@
 import { registerOwnerLibrary, registerPublicLibrary } from './public-library.js';
-import { financePayments, registerFinance } from './finance.js';
+import { financePayments, paymentAccountOptions, registerFinance, resolvePaymentAccount } from './finance.js';
 import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from './shared/indian-phone.mjs';
 import { registerWhatsAppSettings, startWhatsAppReminders, whatsappSettings } from './whatsapp.js';
 import { createHash, randomBytes } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
+import express from 'express';
 import mongoose from 'mongoose';
 import { bookingsOverlap, dayMs, fullDayShift, shiftDateAt, validShiftTime as validTime } from './shared/booking-times.mjs';
 import { defaultSeatFloor, seatKey, seatMapPosition } from './shared/seat-identity.mjs';
@@ -12,6 +14,8 @@ const paymentSchema = new mongoose.Schema({
   branch: String,
   date: String,
   method: String,
+  accountId: String,
+  accountName: String,
   upiReference: String,
   voidedAt: Date,
   membership: new mongoose.Schema({ validFrom: String, validUntil: String }, { _id: false }),
@@ -23,10 +27,12 @@ const paymentRequestSchema = new mongoose.Schema({
   amountPaise: Number,
   status: { type: String, enum: ['pending', 'review', 'paid', 'cancelled', 'declined'] },
   upiUrl: String,
+  accountId: String,
+  accountName: String,
   upiReference: String,
   createdAt: Date,
   booking: new mongoose.Schema({
-    branch: String, floor: String, seat: String, shift: String, validFrom: String, validUntil: String,
+    branch: String, floor: String, seat: String, shift: String, validFrom: String, validUntil: String, feePaise: Number,
   }, { _id: false }),
 });
 const attendanceSchema = new mongoose.Schema({
@@ -56,6 +62,8 @@ const studentSchema = new mongoose.Schema({
   whatsappConsentPhone: String,
   loginEmail: { type: String, unique: true, sparse: true },
   registrationAnswer: String,
+  qrRegistration: Boolean,
+  renewalRequestedAt: Date,
   intakeBranch: String,
   email: String,
   phone: String,
@@ -174,12 +182,23 @@ const shifts = ['Morning', 'Afternoon', 'Evening', 'Night', fullDayShift];
 const shiftTimingKey = (branch, shift) => Buffer.from(JSON.stringify([branch.toLowerCase(), shift])).toString('base64url');
 const legacySeatKey = (branch, seat) => JSON.stringify([branch.toLowerCase(), seat.toLowerCase()]);
 const seatCollation = { locale: 'en', strength: 2 };
-const ownerFields = 'name email phone address age emergencyContact registrationAnswer intakeBranch hasAadhaarPhoto hasPanPhoto createdAt assignment payments membershipVerification shiftTimings';
+const ownerFields = 'name email phone address age emergencyContact registrationAnswer intakeBranch hasAadhaarPhoto hasPanPhoto createdAt assignment payments membershipVerification shiftTimings renewalRequestedAt';
 const registrationSettings = (settings) => ({ photo: settings?.registration?.photo ?? 'required',
   extraLabel: settings?.registration?.extraLabel ?? '', extraRequired: settings?.registration?.extraRequired ?? false });
 const normalizedEmail = (value) => typeof value === 'string' ? value.trim().toLowerCase() : '';
 const validEmail = (value) => value.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 const placeholderId = (email) => 'owner:' + email;
+
+function registrationLanOrigins(origin) {
+  const url = new URL(origin);
+  if (url.protocol !== 'http:' || !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) return [];
+  return Object.values(networkInterfaces()).flat().filter(({ family, internal, address }) =>
+    family === 'IPv4' && !internal && /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(address)
+  ).map(({ address }) => {
+    url.hostname = address;
+    return url.origin;
+  });
+}
 
 function legacySeatFloors(seats) {
   return new Map(seats.filter(({ key, branch, seat }) => key === legacySeatKey(branch, seat))
@@ -396,6 +415,13 @@ function membershipPaid(student) {
   return membershipPayment(student).paid;
 }
 
+function paymentBalanceError(student, amountPaise) {
+  const { balancePaise, covered } = membershipPayment(student);
+  if (covered || balancePaise === 0) return 'This membership fee has already been received.';
+  if (balancePaise !== null && amountPaise > balancePaise) return 'This payment exceeds the remaining membership balance.';
+  return '';
+}
+
 function ownerStudentView({ payments, membershipVerification, hasAadhaarPhoto, hasPanPhoto, ...student }) {
   const payment = membershipPayment({ assignment: student.assignment, payments, membershipVerification });
   return {
@@ -415,14 +441,16 @@ function paymentAmount(value) {
   return typeof value === 'string' && /^\d{1,7}(?:\.\d{1,2})?$/.test(value)
     ? Math.round(Number(value) * 100) : 0;
 }
-const manualPaymentMethods = ['UPI', 'Cash', 'Other'];
-
 function paymentRequestView({ _id, amountPaise, status, upiReference, upiUrl, booking, createdAt }) {
   return {
     _id, amountPaise, status, upiReference, booking,
     requestedOn: createdAt ? dayFormat.format(createdAt) : undefined,
     ...(status === 'pending' && { upiUrl }),
   };
+}
+
+function ownerPaymentRequestView(request) {
+  return { ...paymentRequestView(request), accountId: request.accountId, accountName: request.accountName };
 }
 
 function shortText(value) {
@@ -484,6 +512,7 @@ async function studentView(student, day = today()) {
     hasAadhaarPhoto: Boolean(student.hasAadhaarPhoto),
     hasPanPhoto: Boolean(student.hasPanPhoto),
     assignment: visibleAssignment,
+    renewalRequestedAt: student.renewalRequestedAt,
     membershipPaid: payment.paid,
     membershipPayment: payment,
     shiftTiming: timing,
@@ -502,7 +531,152 @@ export function startStudentReminders() {
 }
 
 export function registerPublicStudentLibrary(app, origin, localOrigin) {
+  const registration = '/api/public/student-registration';
+  const attempts = new Map();
+  const windowMs = 15 * 60 * 1000;
+  let resetAt = 0;
+
+  app.get(registration, async (_req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({ error: 'Registration is temporarily unavailable. Please try again.' });
+    }
+    const [settings, branches] = await Promise.all([
+      MembershipSettings.findById(membershipSettingsId).lean(),
+      branchNames(),
+    ]);
+    res.json({ ...registrationSettings(settings), branches });
+  });
+
+  app.post(registration, (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    const requestOrigin = req.get('Origin');
+    const requestHost = req.get('Host');
+    const localOrigins = [localOrigin?.origin, ...registrationLanOrigins(origin)].filter(Boolean);
+    if (requestOrigin !== origin && !localOrigins.some((address) =>
+      requestOrigin === address && new URL(address).host === requestHost)) {
+      return res.status(403).json({ error: 'Open the registration link directly to submit the form.' });
+    }
+    if (mongoose.connection.readyState !== 1) {
+      return res.status(503).json({ error: 'Registration is temporarily unavailable. Please try again.' });
+    }
+    if (Date.now() >= resetAt) {
+      attempts.clear();
+      resetAt = Date.now() + windowMs;
+    }
+    const count = attempts.get(req.ip) ?? 0;
+    if (count >= 100) return res.status(429).json({ error: 'Too many submissions. Please try again later.' });
+    attempts.set(req.ip, count + 1);
+    next();
+  }, express.json({ limit: '2400kb' }), async (req, res) => {
+    const body = req.body ?? {};
+    const { name: rawName, email: rawEmail, phone: rawPhone, branch, photo, registrationAnswer } = body;
+    const name = shortText(rawName);
+    const email = normalizedEmail(rawEmail);
+    const phone = normalizeIndianMobile(rawPhone);
+    if (!name || !validEmail(email)) return res.status(400).json({ error: 'Enter your full name and a valid email.' });
+    if (!phone) return res.status(400).json({ error: indianMobileMessage });
+    const contact = studentContactDetails({ address: body.address ?? '', age: body.age ?? 0, emergencyContact: body.emergencyContact ?? '' });
+    if (contact.error) return res.status(400).json(contact);
+    const intakeBranch = branch ? await findBranch(shortText(branch) || '') : undefined;
+    if (branch && !intakeBranch) return res.status(400).json({ error: 'Choose a listed branch.' });
+
+    const settings = registrationSettings(await MembershipSettings.findById(membershipSettingsId).lean());
+    const details = registrationDetails(settings, photo, registrationAnswer);
+    if (details.error) return res.status(400).json(details);
+    const docError = applyDocumentUpdates(body, details);
+    if (docError) return res.status(400).json({ error: docError });
+
+    await Student.init();
+    if (!await Student.exists({ email }).collation({ locale: 'en', strength: 2 })) {
+      try {
+        await Student.create({
+          googleId: placeholderId(email), loginEmail: email, email, name, phone, intakeBranch,
+          qrRegistration: true, ...contact, ...details,
+        });
+      } catch (error) {
+        if (error.code !== 11000) throw error;
+      }
+    }
+    res.status(201).json({ received: true });
+  });
+
+  app.use(registration, (error, _req, res, _next) => {
+    const invalid = error.status === 400 || error.status === 413;
+    if (!invalid) console.error('Student registration request failed:', error.name);
+    res.status(invalid ? error.status : 503).json({
+      error: invalid ? 'Check your registration details and photo size.' : 'Registration is temporarily unavailable. Please try again.',
+    });
+  });
+
   registerPublicLibrary(app, { branchNames, BranchShiftDefault, shifts, origin, localOrigin });
+}
+
+function studentContactDetails({ address, age, emergencyContact }) {
+  const details = {};
+  if (address !== undefined) {
+    details.address = typeof address === 'string' ? address.trim() : '';
+    if (!details.address || details.address.length > 500) {
+      return { error: 'Enter an address up to 500 characters.' };
+    }
+  }
+  if (age !== undefined) {
+    if (!Number.isInteger(age) || age < 1 || age > 120) {
+      return { error: 'Enter an age between 1 and 120.' };
+    }
+    details.age = age;
+  }
+  if (emergencyContact !== undefined) {
+    details.emergencyContact = normalizeIndianPhone(emergencyContact);
+    if (!details.emergencyContact) return { error: `Emergency contact. ${indianPhoneMessage}` };
+  }
+  return details;
+}
+
+const documentFields = { aadhaar: ['aadhaarPhoto', 'hasAadhaarPhoto'], pan: ['panPhoto', 'hasPanPhoto'] };
+
+function applyDocumentUpdates(body, set, unset) {
+  for (const [kind, [field, flag]] of Object.entries(documentFields)) {
+    const value = body?.[field];
+    if (value === undefined) continue;
+    if (value === null) {
+      if (unset) {
+        unset[field] = 1;
+        unset[flag] = 1;
+      }
+      continue;
+    }
+    if (!validPhoto(value)) {
+      return `Choose a JPEG or PNG ${kind === 'aadhaar' ? 'Aadhaar' : 'PAN'} card photo up to 512 KB.`;
+    }
+    set[field] = value;
+    set[flag] = true;
+  }
+  return null;
+}
+
+function registrationDetails(settings, photo, registrationAnswer) {
+  if ((settings.photo === 'required' && !photo) ||
+      (settings.photo !== 'hidden' && photo !== undefined && !validPhoto(photo))) {
+    return { error: 'Follow the photo requirement shown on the form.' };
+  }
+  const answer = typeof registrationAnswer === 'string' ? registrationAnswer.trim() : '';
+  if (settings.extraLabel && (answer.length > 150 || (settings.extraRequired && !answer))) {
+    return { error: 'Complete the additional registration field using up to 150 characters.' };
+  }
+  return {
+    ...(settings.photo !== 'hidden' && photo && { photo }),
+    ...(settings.extraLabel && answer && { registrationAnswer: settings.extraLabel + ': ' + answer }),
+  };
+}
+
+export async function claimQrStudent(googleId, email) {
+  const loginEmail = normalizedEmail(email);
+  try {
+    await Student.updateOne({ googleId: placeholderId(loginEmail), loginEmail, qrRegistration: true }, { $set: { googleId } });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+  }
 }
 
 export function registerStudentPortal(router, requireRole, origin, requireAttendanceAccess, studentPhone) {
@@ -521,34 +695,55 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     res.json(view);
   });
 
+  router.post('/student/renewal-request', studentOnly, async (req, res) => {
+    const { validFrom, validUntil } = req.body ?? {};
+    if (!validDate(validFrom) || !validDate(validUntil) || validFrom > today() || validFrom > validUntil) {
+      return res.status(400).json({ error: 'Open your current membership before requesting a renewal.' });
+    }
+    const filter = {
+      googleId: req.identity.googleId,
+      assignment: { $ne: null },
+      'assignment.state': { $nin: ['reserved', 'vacated'] },
+      'assignment.type': { $ne: 'floating' },
+      'assignment.validFrom': validFrom,
+      'assignment.validUntil': validUntil,
+    };
+    const student = await Student.findOneAndUpdate({ ...filter, renewalRequestedAt: null },
+      { $set: { renewalRequestedAt: new Date() } }, { returnDocument: 'after' }).lean()
+      ?? await Student.findOne({ ...filter, renewalRequestedAt: { $ne: null } }).lean();
+    if (!student) return res.status(409).json({ error: 'Your membership changed. Refresh it before requesting renewal.' });
+    res.json(await studentView(student));
+  });
+
+  router.get('/owner/renewal-requests', ownerOnly, async (_req, res) => {
+    const students = await Student.find({ renewalRequestedAt: { $type: 'date' },
+      'assignment.state': { $nin: ['reserved', 'vacated'] } })
+      .select('renewalRequestedAt assignment.validFrom assignment.validUntil').lean();
+    res.json({ students, today: today() });
+  });
+
   router.post('/student/register', studentOnly, async (req, res) => {
     const { googleId, email, phone } = req.identity;
     const existing = await Student.findOne({ googleId }).lean();
     if (existing) return res.json(await studentView(existing));
     const settings = registrationSettings(await MembershipSettings.findById(membershipSettingsId).lean());
     const name = shortText(req.body?.name);
-    const { photo, aadhaarPhoto, panPhoto } = req.body ?? {};
-    const answer = typeof req.body?.registrationAnswer === 'string' ? req.body.registrationAnswer.trim() : '';
-    if (!name || (settings.photo === 'required' && !photo) ||
-        (settings.photo !== 'hidden' && photo !== undefined && !validPhoto(photo))) {
-      return res.status(400).json({ error: 'Enter your name and follow the photo requirement shown on the form.' });
-    }
+    const { photo, aadhaarPhoto, panPhoto, registrationAnswer } = req.body ?? {};
+    if (!name) return res.status(400).json({ error: 'Enter your full name.' });
+    const registration = registrationDetails(settings, photo, registrationAnswer);
+    if (registration.error) return res.status(400).json(registration);
     if (aadhaarPhoto !== undefined && !validPhoto(aadhaarPhoto)) {
       return res.status(400).json({ error: 'Choose a JPEG or PNG Aadhaar card photo up to 512 KB.' });
     }
     if (panPhoto !== undefined && !validPhoto(panPhoto)) {
       return res.status(400).json({ error: 'Choose a JPEG or PNG PAN card photo up to 512 KB.' });
     }
-    if (settings.extraLabel && (answer.length > 150 || (settings.extraRequired && !answer))) {
-      return res.status(400).json({ error: 'Complete the additional registration field using up to 150 characters.' });
-    }
     const loginEmail = normalizedEmail(email);
     const details = {
       name,
-      ...(settings.photo !== 'hidden' && photo && { photo }),
+      ...registration,
       ...(aadhaarPhoto && { aadhaarPhoto, hasAadhaarPhoto: true }),
       ...(panPhoto && { panPhoto, hasPanPhoto: true }),
-      ...(settings.extraLabel && answer && { registrationAnswer: settings.extraLabel + ': ' + answer }),
     };
     await Student.init();
     let student;
@@ -566,28 +761,6 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     res.json(await studentView(student));
   });
 
-  const documentFields = { aadhaar: ['aadhaarPhoto', 'hasAadhaarPhoto'], pan: ['panPhoto', 'hasPanPhoto'] };
-
-  function applyDocumentUpdates(body, set, unset) {
-    for (const [kind, [field, flag]] of Object.entries(documentFields)) {
-      const value = body?.[field];
-      if (value === undefined) continue;
-      if (value === null) {
-        if (unset) {
-          unset[field] = 1;
-          unset[flag] = 1;
-        }
-        continue;
-      }
-      if (!validPhoto(value)) {
-        return `Choose a JPEG or PNG ${kind === 'aadhaar' ? 'Aadhaar' : 'PAN'} card photo up to 512 KB.`;
-      }
-      set[field] = value;
-      set[flag] = true;
-    }
-    return null;
-  }
-
   router.post(['/student/profile', '/student/name'], studentOnly, async (req, res) => {
     const name = shortText(req.body?.name);
     if (!name) return res.status(400).json({ error: 'Enter a full name up to 80 characters.' });
@@ -598,7 +771,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const details = {};
     const unset = {};
     if (req.path === '/student/profile') {
-      const { phone, email, address, age, emergencyContact } = req.body;
+      const { phone, email } = req.body;
       if (phone !== undefined) {
         details.phone = normalizeIndianMobile(phone);
         if (!details.phone) return res.status(400).json({ error: indianMobileMessage });
@@ -609,22 +782,9 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
           return res.status(400).json({ error: 'Enter a valid contact email.' });
         }
       }
-      if (address !== undefined) {
-        details.address = typeof address === 'string' ? address.trim() : '';
-        if (!details.address || details.address.length > 500) {
-          return res.status(400).json({ error: 'Enter an address up to 500 characters.' });
-        }
-      }
-      if (age !== undefined) {
-        if (!Number.isInteger(age) || age < 1 || age > 120) {
-          return res.status(400).json({ error: 'Enter an age between 1 and 120.' });
-        }
-        details.age = age;
-      }
-      if (emergencyContact !== undefined) {
-        details.emergencyContact = normalizeIndianPhone(emergencyContact);
-        if (!details.emergencyContact) return res.status(400).json({ error: `Emergency contact. ${indianPhoneMessage}` });
-      }
+      const contact = studentContactDetails(req.body);
+      if (contact.error) return res.status(400).json(contact);
+      Object.assign(details, contact);
       const docError = applyDocumentUpdates(req.body, details, unset);
       if (docError) return res.status(400).json({ error: docError });
     }
@@ -912,14 +1072,15 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const contact = permissions.includes('contacts');
     const collectFees = permissions.includes('collectFees');
     const fees = permissions.includes('fees') || collectFees;
-    const [seats, students, floors] = await Promise.all([
+    const [seats, students, floors, accounts] = await Promise.all([
       permissions.includes('seats') ? Seat.find({ branch }).select('floor seat type').sort({ floor: 1, row: 1, column: 1 }).lean() : undefined,
       permissions.includes('students') ? Student.find(branchStudents(branch))
         .select('name assignment googleId email' + (contact ? ' phone' : '') + (fees ? ' payments membershipVerification' : ''))
         .sort({ name: 1 }).lean() : undefined,
       permissions.includes('students') ? branchSeatFloors(branch) : undefined,
+      collectFees ? paymentAccountOptions() : undefined,
     ]);
-    res.json({ branch, permissions, today: today(), shifts, seats, students: students?.map((student) => {
+    res.json({ branch, permissions, today: today(), shifts, seats, accounts, students: students?.map((student) => {
       const { assignment } = student;
       const payment = fees ? membershipPayment(student) : null;
       const term = membershipTerm(assignment);
@@ -937,26 +1098,29 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
 
   router.post('/staff/students/:id/payment', requireAttendanceAccess, staffAction('collectFees'), async (req, res) => {
     const { id } = req.params;
-    const { amount, date, method, validFrom, validUntil, collectionId } = req.body;
+    const { amount, date, method, accountId, validFrom, validUntil, collectionId } = req.body;
     const amountPaise = paymentAmount(amount);
     const settlesMembership = req.body.settlesMembership === 'yes';
     if (!mongoose.isObjectIdOrHexString(id) || amountPaise <= 0 || !validDate(date) || date > today() ||
-      !manualPaymentMethods.includes(method) || !validDate(validFrom) || !validDate(validUntil) ||
+      !validDate(validFrom) || !validDate(validUntil) ||
       typeof collectionId !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(collectionId)) {
       return res.status(400).json({ error: 'Enter a valid payment amount, date and method.' });
     }
+    const account = await resolvePaymentAccount(accountId, method);
+    if (!account) return res.status(400).json({ error: 'Choose a valid payment account.' });
     const eligible = {
       _id: id, 'assignment.branch': req.attendanceBranch, 'assignment.state': { $nin: ['reserved', 'vacated'] },
     };
     const student = await Student.findOne(eligible).select('assignment payments membershipVerification updatedAt').lean();
     if (!student) return res.status(404).json({ error: 'No approved student with that seat assignment was found in your branch.' });
-    const payment = { amountPaise, date, method, settlesMembership, membership: { validFrom, validUntil },
+    const payment = { amountPaise, date, ...account, settlesMembership, membership: { validFrom, validUntil },
       branch: req.attendanceBranch, collectionId, collectedBy: req.staffEmail };
     const payments = student.payments ?? [];
     const previous = payments.find((receipt) => receipt.collectionId === collectionId);
     if (previous) {
       if (previous.voidedAt || previous.collectedBy !== payment.collectedBy ||
-        previous.amountPaise !== amountPaise || previous.date !== date || previous.method !== method ||
+        previous.amountPaise !== amountPaise || previous.date !== date || previous.method !== account.method ||
+        previous.accountId !== account.accountId ||
         previous.membership?.validFrom !== validFrom || previous.membership?.validUntil !== validUntil ||
         previous.settlesMembership !== settlesMembership || previous.branch !== payment.branch) {
         return res.status(409).json({ error: 'This submission has already been used. Refresh the student list.' });
@@ -1058,6 +1222,108 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     return [...staffEmails].sort();
   }
 
+  async function renameBranchReferences(oldName, newName) {
+    const oldSeats = await Seat.find({ branch: oldName }).lean();
+    if (oldSeats.length) {
+      await Seat.bulkWrite(oldSeats.map((seat) => ({
+        updateOne: {
+          filter: { _id: seat._id },
+          update: {
+            $set: {
+              branch: newName,
+              key: seatKey(newName, seat.floor, seat.seat),
+              ...(seat.row && seat.column && { positionKey: seatPositionKey(newName, seat.floor, seat) }),
+            },
+          },
+        },
+      })));
+    }
+    const oldDefaults = await BranchShiftDefault.find({ branch: oldName }).lean();
+    for (const entry of oldDefaults) {
+      const nextId = shiftTimingKey(newName, entry.shift);
+      if (nextId !== entry._id) {
+        await BranchShiftDefault.updateOne(
+          { _id: nextId },
+          { $set: { branch: newName, shift: entry.shift, start: entry.start, end: entry.end, feePaise: entry.feePaise } },
+          { upsert: true },
+        );
+        await BranchShiftDefault.deleteOne({ _id: entry._id });
+      } else {
+        await BranchShiftDefault.updateOne({ _id: entry._id }, { $set: { branch: newName } });
+      }
+    }
+    const oldScheduleKey = oldName.toLowerCase();
+    const newScheduleKey = newName.toLowerCase();
+    if (oldScheduleKey !== newScheduleKey) {
+      const oldSchedule = await BookingSchedule.findById(oldScheduleKey).lean();
+      if (oldSchedule) {
+        await BookingSchedule.updateOne(
+          { _id: newScheduleKey },
+          { $set: { revision: oldSchedule.revision ?? 0 } },
+          { upsert: true },
+        );
+        await BookingSchedule.deleteOne({ _id: oldScheduleKey });
+      }
+    }
+    const updates = [
+      CheckIn.updateMany({ branch: oldName }, { $set: { branch: newName } }),
+      mongoose.model('AttendanceStaff').updateMany({ branch: oldName }, { $set: { branch: newName } }),
+      mongoose.model('FinanceExpense').updateMany({ branch: oldName }, { $set: { branch: newName } }),
+    ];
+    if (mongoose.models.LibraryEnquiry) {
+      updates.push(mongoose.models.LibraryEnquiry.updateMany({ branch: oldName }, { $set: { branch: newName } }));
+    }
+    await Promise.all(updates);
+
+    const oldTimingKeys = shifts.map((shift) => shiftTimingKey(oldName, shift));
+    const students = await Student.find({ $or: [
+      { intakeBranch: oldName },
+      { 'assignment.branch': oldName },
+      { 'payments.branch': oldName },
+      { 'paymentRequests.booking.branch': oldName },
+      { 'attendance.branch': oldName },
+      { 'assignmentHistory.previous.branch': oldName },
+      ...oldTimingKeys.map((key) => ({ ['shiftTimings.' + key + '.branch']: oldName })),
+    ] }).lean();
+    for (const student of students) {
+      const set = {};
+      const unset = {};
+      if (student.intakeBranch === oldName) set.intakeBranch = newName;
+      if (student.assignment?.branch === oldName) set['assignment.branch'] = newName;
+      if (Array.isArray(student.payments) && student.payments.some((entry) => entry?.branch === oldName)) {
+        set.payments = student.payments.map((entry) => entry?.branch === oldName ? { ...entry, branch: newName } : entry);
+      }
+      if (Array.isArray(student.paymentRequests) && student.paymentRequests.some((entry) => entry?.booking?.branch === oldName)) {
+        set.paymentRequests = student.paymentRequests.map((entry) => entry?.booking?.branch === oldName
+          ? { ...entry, booking: { ...entry.booking, branch: newName } } : entry);
+      }
+      if (Array.isArray(student.attendance) && student.attendance.some((entry) => entry?.branch === oldName)) {
+        set.attendance = student.attendance.map((entry) => entry?.branch === oldName ? { ...entry, branch: newName } : entry);
+      }
+      if (Array.isArray(student.assignmentHistory) && student.assignmentHistory.some((entry) => entry?.previous?.branch === oldName)) {
+        set.assignmentHistory = student.assignmentHistory.map((entry) => entry?.previous?.branch === oldName
+          ? { ...entry, previous: { ...entry.previous, branch: newName } } : entry);
+      }
+      if (student.shiftTimings && typeof student.shiftTimings === 'object') {
+        for (const shift of shifts) {
+          const oldKey = shiftTimingKey(oldName, shift);
+          const timing = student.shiftTimings[oldKey];
+          if (timing?.branch === oldName) {
+            const newKey = shiftTimingKey(newName, shift);
+            set['shiftTimings.' + newKey] = { ...timing, branch: newName };
+            if (newKey !== oldKey) unset['shiftTimings.' + oldKey] = 1;
+          }
+        }
+      }
+      if (Object.keys(set).length || Object.keys(unset).length) {
+        await Student.updateOne(
+          { _id: student._id },
+          { ...(Object.keys(set).length && { $set: set }), ...(Object.keys(unset).length && { $unset: unset }) },
+        );
+      }
+    }
+  }
+
   router.post(['/owner/branches', '/owner/branches/edit'], ownerOnly, async (req, res) => {
     const name = shortText(req.body?.name);
     if (!name) return res.status(400).json({ error: 'Enter a branch name of up to 80 characters.' });
@@ -1088,13 +1354,33 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     }
     const details = { name, address: address.trim(), contactPerson: contactPerson.trim(), phone: mobile };
     if (req.path.endsWith('/edit')) {
-      const registered = await Branch.updateOne({ _id: name.toLowerCase(), name }, { $set: details });
-      if (!registered.matchedCount) {
-        if (!await Seat.exists({ branch: name })) return res.status(404).json({ error: 'Branch no longer exists.' });
-        await Branch.updateOne({ _id: name.toLowerCase() }, { $set: details }, { upsert: true });
+      const previousName = shortText(req.body?.previousName) || name;
+      const oldId = previousName.toLowerCase();
+      const newId = name.toLowerCase();
+      const renaming = name !== previousName;
+      const existing = await Branch.findOne({ _id: oldId, name: previousName }).lean();
+      if (!existing && !await Seat.exists({ branch: previousName })) {
+        return res.status(404).json({ error: 'Branch no longer exists.' });
+      }
+      if (renaming && newId !== oldId && await findBranch(name)) {
+        return res.status(409).json({ error: 'This branch already exists.' });
+      }
+      if (existing && newId !== oldId) {
+        try {
+          await Branch.create({ _id: newId, ...details });
+        } catch (error) {
+          if (error.code === 11000) return res.status(409).json({ error: 'This branch already exists.' });
+          throw error;
+        }
+        await Branch.deleteOne({ _id: oldId, name: previousName });
+      } else {
+        await Branch.updateOne({ _id: newId }, { $set: details }, { upsert: true });
+      }
+      if (renaming) {
+        await renameBranchReferences(previousName, name);
       }
       const staff = await syncBranchStaff(name, staffEmails);
-      return res.json({ ...details, staff });
+      return res.json({ ...details, previousName, staff });
     }
     if (await findBranch(name)) return res.status(409).json({ error: 'This branch already exists.' });
     try {
@@ -1152,13 +1438,15 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
       BranchShiftDefault.find().lean(),
       whatsappSettings(), branchDirectory(), branchSeatFloors(),
     ]);
+    const lanOrigin = registrationLanOrigins(origin)[0];
     res.json({ students: students.map((student) => ownerStudentView(studentWithSeatFloor(student, floors))),
       shifts, today: day, collections, shiftDefaults, whatsapp, branchDetails,
       branches: branchDetails.map(({ name }) => name),
       registration: registrationSettings(membershipSettings),
       renewalMonths: membershipSettings?.renewalMonths ?? defaultRenewalMonths,
       defaultUpiId: membershipSettings?.upiId ?? merchantUpiId(),
-      registrationUrl: origin + '/student/login?join=1' });
+      registrationUrl: (lanOrigin || origin) + '/student/register',
+      registrationOnLan: Boolean(lanOrigin) });
   });
 
   router.post('/owner/membership-settings', ownerOnly, async (req, res) => {
@@ -1295,6 +1583,102 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     res.json({ student: await ownerStudentWithSeatFloor(student) });
   });
 
+  router.post('/owner/students/:id/edit', ownerOnly, async (req, res) => {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: 'Student not found.' });
+    const current = await Student.findById(req.params.id).select('googleId email loginEmail').lean();
+    if (!current) return res.status(404).json({ error: 'Student not found.' });
+    const body = req.body ?? {};
+    const name = shortText(body.name);
+    const email = normalizedEmail(body.email);
+    if (!name || !validEmail(email)) {
+      return res.status(400).json({ error: 'Enter a full name and a valid email address.' });
+    }
+    const set = { name, email };
+    const unset = {};
+    if (body.phone !== undefined) {
+      if (typeof body.phone !== 'string') return res.status(400).json({ error: indianMobileMessage });
+      const rawPhone = body.phone.trim();
+      if (rawPhone) {
+        const phone = normalizeIndianMobile(rawPhone);
+        if (!phone) return res.status(400).json({ error: indianMobileMessage });
+        set.phone = phone;
+      } else {
+        unset.phone = 1;
+      }
+    }
+    if (body.emergencyContact !== undefined) {
+      if (typeof body.emergencyContact !== 'string') {
+        return res.status(400).json({ error: `Emergency contact. ${indianPhoneMessage}` });
+      }
+      const rawEmergency = body.emergencyContact.trim();
+      if (rawEmergency) {
+        const emergencyContact = normalizeIndianPhone(rawEmergency);
+        if (!emergencyContact) return res.status(400).json({ error: `Emergency contact. ${indianPhoneMessage}` });
+        set.emergencyContact = emergencyContact;
+      } else {
+        unset.emergencyContact = 1;
+      }
+    }
+    if (body.age !== undefined) {
+      const rawAge = body.age;
+      if (rawAge === '' || rawAge === null) {
+        unset.age = 1;
+      } else {
+        const parsedAge = typeof rawAge === 'number' ? rawAge : typeof rawAge === 'string' && /^\d+$/.test(rawAge.trim()) ? Number(rawAge.trim()) : NaN;
+        if (!Number.isInteger(parsedAge) || parsedAge < 1 || parsedAge > 120) {
+          return res.status(400).json({ error: 'Enter an age between 1 and 120.' });
+        }
+        set.age = parsedAge;
+      }
+    }
+    if (body.address !== undefined) {
+      if (typeof body.address !== 'string' || body.address.trim().length > 500) {
+        return res.status(400).json({ error: 'Enter an address up to 500 characters.' });
+      }
+      const address = body.address.trim();
+      if (address) set.address = address;
+      else unset.address = 1;
+    }
+    if (body.intakeBranch !== undefined) {
+      if (typeof body.intakeBranch !== 'string') return res.status(400).json({ error: 'Choose a listed branch.' });
+      const requestedBranch = body.intakeBranch.trim();
+      if (requestedBranch) {
+        const found = await findBranch(shortText(requestedBranch) || '');
+        if (!found) return res.status(400).json({ error: 'Choose a listed branch.' });
+        set.intakeBranch = found;
+      } else {
+        unset.intakeBranch = 1;
+      }
+    }
+    const emailChanged = email !== current.email?.toLowerCase();
+    if (emailChanged) {
+      const duplicate = await Student.exists({ _id: { $ne: current._id }, email }).collation({ locale: 'en', strength: 2 });
+      if (duplicate) return res.status(409).json({ error: 'A student with this email already exists.' });
+      if (current.loginEmail && current.googleId === placeholderId(current.loginEmail)) {
+        set.googleId = placeholderId(email);
+        set.loginEmail = email;
+      }
+    }
+    const update = { $set: set, ...(Object.keys(unset).length && { $unset: unset }) };
+    let student;
+    try {
+      student = await Student.findByIdAndUpdate(current._id, update, { returnDocument: 'after' })
+        .select(ownerFields).lean();
+    } catch (error) {
+      if (error.code === 11000) return res.status(409).json({ error: 'A student with this email already exists.' });
+      throw error;
+    }
+    if (!student) return res.status(404).json({ error: 'Student not found.' });
+    res.json({ student: await ownerStudentWithSeatFloor(student) });
+  });
+
+  router.post('/owner/students/:id/delete', ownerOnly, async (req, res) => {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: 'Student not found.' });
+    const removed = await Student.findByIdAndDelete(req.params.id).select('_id').lean();
+    if (!removed) return res.status(404).json({ error: 'Student not found.' });
+    res.json({ removed: true, id: String(removed._id) });
+  });
+
   async function saveAssignment(req, res, fromBooking = false) {
     const { shift, validFrom, validUntil, feeAmount } = req.body ?? {};
     const branchName = shortText(req.body?.branch);
@@ -1338,14 +1722,26 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         if (type === 'floating' && days !== 1) return { status: 400, error: 'Floating seats can be booked for one date.' };
         const current = await Student.findOne(filter).select('assignment shiftTimings updatedAt').session(session).lean();
         if (!current) return {};
+        if (req.body.intent === 'renew' && req.body.previousValidUntil !== undefined &&
+            (current.assignment?.validFrom !== req.body.previousValidFrom || current.assignment?.validUntil !== req.body.previousValidUntil ||
+            ['reserved', 'vacated'].includes(current.assignment?.state))) {
+          return { status: 409, error: 'The membership changed. Refresh the student before renewing.' };
+        }
         const assignment = { branch, floor, shift, seat, validFrom, validUntil,
           feePaise: feePaise ?? current.assignment?.feePaise, type, state };
         const occupiedShifts = shift === fullDayShift ? shifts.slice(0, -1) : [shift];
         const key = seatKey(branch, floor, seat);
-        const seatSlots = Array.from({ length: days }, (_, offset) => occupiedShifts.map((occupiedShift) =>
-          JSON.stringify([key, from + offset * dayMs, occupiedShift]))).flat();
         const defaults = await branchTimings(branch, session);
-        const timing = assignmentTiming({ assignment, shiftTimings: current.shiftTimings }, defaults);
+        const requestedStart = req.body?.shiftStart;
+        const requestedEnd = req.body?.shiftEnd;
+        const hasRequestedTiming = shift !== fullDayShift && validTime(requestedStart) && validTime(requestedEnd) && requestedStart !== requestedEnd;
+        const timingKey = shiftTimingKey(branch, shift);
+        const savedTiming = hasRequestedTiming ? { branch, shift, start: requestedStart, end: requestedEnd } : null;
+        const timing = savedTiming ?? assignmentTiming({ assignment, shiftTimings: current.shiftTimings }, defaults);
+        const seatSlots = Array.from({ length: days }, (_, offset) => occupiedShifts.map((occupiedShift) =>
+          shift !== fullDayShift && validTime(timing?.start) && validTime(timing?.end) && timing.start !== timing.end
+            ? JSON.stringify([key, from + offset * dayMs, occupiedShift, timing.start, timing.end])
+            : JSON.stringify([key, from + offset * dayMs, occupiedShift]))).flat();
         const bookings = await seatAssignments(branch, session)
           .where('assignment.seat').equals(seat).where('_id').ne(current._id);
         const floors = legacySeatFloors(selection.inventory);
@@ -1355,7 +1751,10 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         }
         const previous = await resolveSeatFloor(current.assignment);
         const kind = assignmentChange(previous, assignment, req.body?.intent === 'renew');
-        const change = { $set: { assignment, seatSlots } };
+        const change = { $set: { assignment, seatSlots, ...(savedTiming && { ['shiftTimings.' + timingKey]: savedTiming }) } };
+        if (state === 'reserved' || previous?.validFrom !== validFrom || previous?.validUntil !== validUntil) {
+          change.$unset = { renewalRequestedAt: 1 };
+        }
         if (kind) change.$push = { assignmentHistory: { kind, at: new Date(), previous, assignment } };
         const student = await Student.findOneAndUpdate({ ...filter, updatedAt: current.updatedAt ?? null }, change,
           { returnDocument: 'after', session }).select(ownerFields).lean();
@@ -1566,7 +1965,8 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const previous = await resolveSeatFloor(student.assignment);
     const update = student.assignment.state === 'reserved' ? { assignment: null } : { 'assignment.state': 'vacated' };
     const released = await Student.findOneAndUpdate(filter,
-      { $set: update, $unset: { seatSlots: 1 }, $push: { assignmentHistory: { kind: 'released', at: new Date(), previous } } },
+      { $set: update, $unset: { seatSlots: 1, renewalRequestedAt: 1 },
+        $push: { assignmentHistory: { kind: 'released', at: new Date(), previous } } },
       { returnDocument: 'after' }).select(ownerFields).lean();
     if (!released) return res.status(409).json({ error: 'This booking has changed. Refresh the seat map.' });
     res.json({ student: await ownerStudentWithSeatFloor(released) });
@@ -1583,7 +1983,16 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.sendStatus(404);
     const student = await Student.findById(req.params.id).select(ownerFields).lean();
     if (!student) return res.sendStatus(404);
-    if (!membershipPayment(student).covered) {
+    const payment = membershipPayment(student);
+    const vacatedAndPaid = student.assignment?.state === 'vacated' && (payment.balancePaise === 0 ||
+      membershipPayment({ ...student, assignment: { ...student.assignment, state: 'booked' } }).covered);
+    if (vacatedAndPaid) {
+      return res.status(409).json({ error: 'This membership fee has already been received.' });
+    }
+    if (!student.assignment || ['reserved', 'vacated'].includes(student.assignment.state)) {
+      return res.status(409).json({ error: 'Assign a seat before recording a payment.' });
+    }
+    if (!payment.covered) {
       return res.status(409).json({ error: 'Record the membership payment before changing its verification status.' });
     }
     const { validFrom, validUntil, state, feePaise } = student.assignment;
@@ -1635,40 +2044,54 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
   });
 
   router.post('/owner/students/:id/payment', ownerOnly, async (req, res) => {
-    const { amount, date, method } = req.body ?? {};
+    const { amount, date, method, accountId } = req.body ?? {};
     const amountPaise = paymentAmount(amount);
-    if (amountPaise <= 0 || !validDate(date) || date > today() || !manualPaymentMethods.includes(method)) {
-      return res.status(400).json({ error: 'Enter a valid payment amount, date and method.' });
+    if (amountPaise <= 0 || !validDate(date) || date > today()) {
+      return res.status(400).json({ error: 'Enter a valid payment amount and date.' });
     }
     if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: 'Student not found.' });
-    const eligible = { _id: req.params.id, assignment: { $ne: null }, 'assignment.state': { $ne: 'reserved' } };
-    const assigned = await Student.findOne(eligible).select('assignment').lean();
-    if (!assigned) return res.status(404).json({ error: 'An approved student is required.' });
+    const account = await resolvePaymentAccount(accountId, method);
+    if (!account) return res.status(400).json({ error: 'Choose a valid payment account.' });
+    const eligible = { _id: req.params.id, assignment: { $ne: null }, 'assignment.state': { $nin: ['reserved', 'vacated'] } };
+    const assigned = await Student.findOne(eligible).select('assignment payments updatedAt').lean();
+    if (!assigned) {
+      const exists = await Student.exists({ _id: req.params.id });
+      if (!exists) return res.status(404).json({ error: 'Student not found.' });
+      return res.status(409).json({ error: 'Assign a seat before recording a payment.' });
+    }
     const membership = membershipTerm(assigned.assignment);
+    if (!membership) return res.status(409).json({ error: 'Set the membership dates before recording a payment.' });
+    const balanceError = paymentBalanceError({ ...assigned, assignment: { ...assigned.assignment, state: 'booked' } }, amountPaise);
+    if (balanceError) return res.status(409).json({ error: balanceError });
     const settlesMembership = req.body?.settlesMembership === true || req.body?.settlesMembership === 'yes';
     const student = await Student.findOneAndUpdate({
       ...eligible,
       'assignment.branch': assigned.assignment.branch,
-      'assignment.validFrom': membership?.validFrom,
-      'assignment.validUntil': membership?.validUntil,
-    }, { $push: { payments: { amountPaise, date, method, membership, settlesMembership, branch: assigned.assignment.branch } } },
+      'assignment.validFrom': membership.validFrom,
+      'assignment.validUntil': membership.validUntil,
+      'assignment.feePaise': assigned.assignment.feePaise ?? null,
+      updatedAt: assigned.updatedAt ?? null,
+      [`payments.${assigned.payments?.length ?? 0}`]: { $exists: false },
+    }, { $push: { payments: { amountPaise, date, ...account, membership, settlesMembership, branch: assigned.assignment.branch } } },
     { returnDocument: 'after' }).select(ownerFields).lean();
-    if (!student) return res.status(404).json({ error: 'An approved student is required.' });
+    if (!student) return res.status(409).json({ error: 'The payment or membership changed. Review the balance and try again.' });
     res.json({ receipt: student.payments.at(-1), student: await ownerStudentWithSeatFloor(student) });
   });
 
   router.get('/owner/students/:id/payment-requests', ownerOnly, async (req, res) => {
     if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.sendStatus(404);
-    const [student, settings] = await Promise.all([
+    const [student, settings, accounts] = await Promise.all([
       Student.findById(req.params.id).select('paymentRequests payments googleId phone').lean(),
       MembershipSettings.findById(membershipSettingsId).lean(),
+      paymentAccountOptions(),
     ]);
     if (!student) return res.sendStatus(404);
     res.json({
-      requests: (student.paymentRequests ?? []).map(paymentRequestView).reverse(),
+      requests: (student.paymentRequests ?? []).map(ownerPaymentRequestView).reverse(),
       receipts: (student.payments ?? []).filter(({ voidedAt }) => !voidedAt)
-        .map(({ _id, amountPaise, date, method, upiReference, membership, settlesMembership }) =>
-        ({ _id, amountPaise, date, method, upiReference, membership, settlesMembership })).reverse(),
+        .map(({ _id, amountPaise, date, method, accountName, branch, upiReference, membership, settlesMembership }) =>
+        ({ _id, amountPaise, date, method, accountName, branch, upiReference, membership, settlesMembership })).reverse(),
+      accounts,
       studentUrl: origin + '/student/login#payments',
       defaultUpiId: settings?.upiId ?? merchantUpiId(),
       phone: student.phone || await studentPhone(student.googleId),
@@ -1683,6 +2106,10 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
       'An approved student with no open payment request is required.';
     const amountPaise = paymentAmount(req.body?.amount);
     if (amountPaise <= 0) return res.status(400).json({ error: 'Enter a valid payment amount.' });
+    const account = await resolvePaymentAccount(req.body?.accountId, 'UPI');
+    if (!account || !['UPI', 'Bank transfer'].includes(account.method)) {
+      return res.status(400).json({ error: 'Choose a UPI or bank account for the payment.' });
+    }
     const settings = await MembershipSettings.findById(membershipSettingsId).lean();
     const defaultUpiId = settings?.upiId ?? merchantUpiId();
     const inputUpiId = req.body?.upiId;
@@ -1705,23 +2132,28 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const eligible = {
       _id: req.params.id,
       assignment: { $ne: null },
-      'assignment.state': { $ne: 'reserved' },
+      'assignment.state': { $nin: ['reserved', 'vacated'] },
       paymentRequests: replaceId
         ? { $elemMatch: { _id: replaceId, status: 'pending' } }
         : { $not: { $elemMatch: { status: { $in: ['pending', 'review'] } } } },
     };
     const student = await Student.findOne(eligible).select('assignment payments').lean();
     if (!student?.assignment) {
+      const existing = await Student.findById(req.params.id).select('assignment').lean();
+      if (!existing) return res.sendStatus(404);
+      if (!existing.assignment || ['reserved', 'vacated'].includes(existing.assignment.state)) {
+        return res.status(409).json({ error: 'Assign a seat before generating a payment QR.' });
+      }
       return res.status(409).json({ error: unavailable });
     }
-    const { balancePaise } = membershipPayment(student);
-    if (balancePaise !== null && amountPaise > balancePaise) {
-      return res.status(400).json({ error: 'The QR request amount cannot exceed the membership balance.' });
-    }
-    const { branch, seat, shift, validFrom, validUntil, state } = student.assignment;
+    const balanceError = paymentBalanceError(student, amountPaise);
+    if (balanceError) return res.status(409).json({ error: balanceError });
+    const { branch, seat, shift, validFrom, validUntil, state, feePaise } = student.assignment;
     const { floor } = await resolveSeatFloor(student.assignment);
-    const booking = { branch, floor, seat, shift, validFrom, validUntil };
-    const paymentRequest = { _id, amountPaise, status: 'pending', upiUrl: 'upi://pay?' + params, createdAt: new Date(), booking };
+    const booking = { branch, floor, seat, shift, validFrom, validUntil, feePaise };
+    const { accountId, accountName } = account;
+    const paymentRequest = { _id, amountPaise, status: 'pending', upiUrl: 'upi://pay?' + params, createdAt: new Date(), booking,
+      accountId: accountId ?? 'default:' + account.method, accountName };
     const result = await Student.updateOne({
       ...eligible, 'assignment.branch': branch, 'assignment.floor': student.assignment.floor ?? null,
       'assignment.seat': seat, 'assignment.shift': shift,
@@ -1732,7 +2164,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     if (!result.modifiedCount) {
       return res.status(409).json({ error: unavailable });
     }
-    res.status(replaceId ? 200 : 201).json({ paymentRequest: paymentRequestView(paymentRequest) });
+    res.status(replaceId ? 200 : 201).json({ paymentRequest: ownerPaymentRequestView(paymentRequest) });
   });
 
   router.post('/student/payment-requests/:id/reference', studentOnly, async (req, res) => {
@@ -1759,18 +2191,42 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const expected = status === 'cancelled' ? 'pending' : 'review';
     const match = { _id: new mongoose.Types.ObjectId(requestId), status: expected };
     const filter = { _id: id, paymentRequests: { $elemMatch: match } };
-    const student = await Student.findOne(filter).select('assignment').select({ paymentRequests: { $elemMatch: match } }).lean();
+    const student = await Student.findOne(filter).select('assignment payments updatedAt').select({ paymentRequests: { $elemMatch: match } }).lean();
     if (!student?.paymentRequests?.length) return res.status(409).json({ error: 'The payment request status has already changed.' });
     const [paymentRequest] = student.paymentRequests;
     const update = { $set: { 'paymentRequests.$.status': status } };
     let receipt;
+    let receivedAccount;
     if (status === 'paid') {
+      const previousAccount = paymentRequest.accountId ?? 'default:UPI';
+      const chosenAccount = req.body?.accountId ?? previousAccount;
+      const account = await resolvePaymentAccount(chosenAccount, 'UPI', chosenAccount === previousAccount);
+      if (!account || !['UPI', 'Bank transfer'].includes(account.method)) {
+        return res.status(400).json({ error: 'Choose the UPI or bank account that received the payment.' });
+      }
       await Student.init();
       const { amountPaise, upiReference } = paymentRequest;
+      const term = membershipTerm(paymentRequest.booking ?? student.assignment);
+      if (!term) return res.status(409).json({ error: 'The membership dates for this payment request could not be verified.' });
+      const current = membershipTerm(student.assignment);
+      const sameTerm = current?.validFrom === term.validFrom && current.validUntil === term.validUntil;
+      const feePaise = sameTerm ? student.assignment.feePaise : paymentRequest.booking?.feePaise;
+      const balanceError = paymentBalanceError({ assignment: { ...term, feePaise, state: 'booked' }, payments: student.payments },
+        amountPaise);
+      if (balanceError) return res.status(409).json({ error: balanceError });
       filter['payments.upiReference'] = { $ne: upiReference };
+      filter.updatedAt = student.updatedAt ?? null;
+      filter[`payments.${student.payments?.length ?? 0}`] = { $exists: false };
+      const { accountId, accountName } = account;
+      receivedAccount = { accountId: accountId ?? 'default:' + account.method, accountName };
+      update.$set['paymentRequests.$.accountId'] = receivedAccount.accountId;
+      if (accountName) update.$set['paymentRequests.$.accountName'] = accountName;
+      else update.$unset = { 'paymentRequests.$.accountName': 1 };
       receipt = { _id: paymentRequest._id, amountPaise, upiReference, method: 'UPI', date,
+        accountId: accountId ?? (account.method === 'UPI' ? undefined : 'default:' + account.method),
+        accountName: accountName ?? (account.method === 'UPI' ? undefined : account.method),
         branch: paymentRequest.booking?.branch ?? student.assignment?.branch,
-        membership: membershipTerm(paymentRequest.booking ?? student.assignment), settlesMembership: true };
+        membership: term, settlesMembership: true };
       update.$push = { payments: receipt };
     }
     let saved;
@@ -1781,7 +2237,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
       if (error.code !== 11000) throw error;
       return res.status(409).json({ error: 'This UPI reference was already recorded.' });
     }
-    res.json({ paymentRequest: paymentRequestView({ ...paymentRequest, status }), receipt,
+    res.json({ paymentRequest: ownerPaymentRequestView({ ...paymentRequest, ...receivedAccount, status }), receipt,
       student: await ownerStudentWithSeatFloor(saved) });
   });
 

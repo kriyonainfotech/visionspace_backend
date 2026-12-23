@@ -4,7 +4,7 @@ import { createHash, randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import express from 'express';
 import mongoose from 'mongoose';
-import { registerPublicStudentLibrary, registerStudentPortal, sendPhoto, validDate, validPhoto } from './student.js';
+import { claimQrStudent, registerPublicStudentLibrary, registerStudentPortal, sendPhoto, validDate, validPhoto } from './student.js';
 
 const userSchema = new mongoose.Schema({
   googleId: { type: String, required: true, unique: true },
@@ -291,6 +291,7 @@ export function registerAuth(app) {
     await User.init();
     const user = await User.findOneAndUpdate({ googleId }, { $set: { email: account.email } },
       { upsert: true, returnDocument: 'after' }).lean();
+    await claimQrStudent(googleId, user.email);
     await startSession(req, res, { role: 'student', googleId, email: user.email });
     res.json(userAccount(user));
   });
