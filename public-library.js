@@ -12,7 +12,7 @@ const defaultHeroTagline = 'Vision Space Reading Hall';
 const defaultHeroTitle = 'A calm space built for deep focus.';
 const defaultHeroSubtitle = 'Dedicated reading desks, flexible daily shifts, and a clean digital portal for your assigned seat, membership, and payment receipts.';
 const defaultAboutHeading = 'Designed for consistent daily study.';
-const defaultAbout = 'Vision Space is a reading hall for independent study, exam preparation and building a consistent study routine. Enquire about seating, shifts and membership at your preferred branch.';
+const defaultAbout = 'Vision Space is a reading hall for independent study, exam preparation and building a consistent study routine. Enquire about seating, shifts and membership at your preferred branch admin.';
 const defaultFooterTagline = 'Self-study reading hall with assigned seating and flexible daily shifts.';
 const defaultFacilityItems = [
   { title: 'Quiet reading space', description: 'A calm shared hall built for independent study and exam preparation.' },
@@ -21,7 +21,7 @@ const defaultFacilityItems = [
   { title: 'Student portal', description: 'View your assigned seat, membership dates, and payment receipts online.' },
 ];
 const defaultSteps = [
-  { title: 'Enquire or visit', description: 'Send your preferred branch and shift online, or drop by the reading hall.' },
+  { title: 'Enquire or visit', description: 'Send your preferred branch admin and shift online, or drop by the reading hall.' },
   { title: 'Pick your seat & shift', description: 'Choose an available desk and a study schedule that fits your daily routine.' },
   { title: 'Manage your membership', description: 'View your assigned seat, membership validity, and fee receipts anytime online.' },
 ];
@@ -175,7 +175,7 @@ export function registerPublicLibrary(app, { branchNames, BranchShiftDefault, sh
     }
     if (req.body.website) return res.status(400).json({ error: 'The enquiry could not be submitted.' });
     if (branch && !(await branchNames()).includes(branch)) {
-      return res.status(400).json({ error: 'Choose a listed branch or Any branch.' });
+      return res.status(400).json({ error: 'Choose a listed branch admin or Any branch admin.' });
     }
     try {
       await Enquiry.init();
@@ -197,10 +197,11 @@ export function registerPublicLibrary(app, { branchNames, BranchShiftDefault, sh
   app.use('/api/public', router);
 }
 
-export function registerOwnerLibrary(router, ownerOnly, { validPhoto }) {
-  router.get('/owner/public-library', ownerOnly, async (_req, res) => res.json(await getSite()));
+export function registerOwnerLibrary(router, ownerOnly, { validPhoto, requireAccess = () => ownerOnly }) {
+  const sameBranch = (left = '', right = '') => left.toLowerCase() === right.toLowerCase();
+  router.get('/owner/public-library', requireAccess('websiteSettings', 'settings'), async (_req, res) => res.json(await getSite()));
 
-  router.post('/owner/public-library', ownerOnly, async (req, res) => {
+  router.post('/owner/public-library', requireAccess('websiteSettings'), async (req, res) => {
     const body = req.body ?? {};
     const has = (key) => Object.prototype.hasOwnProperty.call(body, key);
     const updates = {};
@@ -319,7 +320,7 @@ export function registerOwnerLibrary(router, ownerOnly, { validPhoto }) {
     res.json(await getSite());
   });
 
-  router.post('/owner/public-library/photos/:slot', ownerOnly, async (req, res) => {
+  router.post('/owner/public-library/photos/:slot', requireAccess('websiteSettings'), async (req, res) => {
     const { slot } = req.params;
     if (!photoSlots.includes(slot)) return res.sendStatus(404);
     if (req.body?.remove === true) {
@@ -342,27 +343,51 @@ export function registerOwnerLibrary(router, ownerOnly, { validPhoto }) {
     res.json(await getSite());
   });
 
-  router.get('/owner/enquiries', ownerOnly, async (req, res) => {
+  router.get('/owner/enquiries', requireAccess('enquiries'), async (req, res) => {
     const { before, branch } = req.query;
     if (before !== undefined && (typeof before !== 'string' || !mongoose.isObjectIdOrHexString(before))) {
       return res.status(400).json({ error: 'The enquiry page cursor is invalid.' });
     }
     if (branch !== undefined && (typeof branch !== 'string' || !branch.trim() || branch.length > 80)) {
-      return res.status(400).json({ error: 'Choose a valid branch.' });
+      return res.status(400).json({ error: 'Choose a valid branch admin.' });
     }
-    const filter = { ...(before && { _id: { $lt: before } }), ...(branch && { branch }) };
+    const branchFilter = req.isStaff ? { branch: req.attendanceBranch } : (branch ? { branch } : {});
+    const filter = { ...(before && { _id: { $lt: before } }), ...branchFilter };
     const results = await Enquiry.find(filter).collation({ locale: 'en', strength: 2 }).sort({ _id: -1 }).limit(31).lean();
     const rows = results.slice(0, 30);
     res.json({ rows, next: results.length > 30 ? rows.at(-1)._id : null });
   });
 
-  router.post('/owner/enquiries/:id/status', ownerOnly, async (req, res) => {
+  router.post('/owner/enquiries/:id/status', requireAccess('manageEnquiries'), async (req, res) => {
     const { status } = req.body ?? {};
     if (!mongoose.isObjectIdOrHexString(req.params.id) || !['new', 'contacted'].includes(status)) {
       return res.status(400).json({ error: 'Choose a valid enquiry and status.' });
     }
+    if (req.isStaff) {
+      const target = await Enquiry.findById(req.params.id).select('branch').lean();
+      if (!target) return res.status(404).json({ error: 'Enquiry not found.' });
+      if (target.branch && !sameBranch(target.branch, req.attendanceBranch)) {
+        return res.status(403).json({ error: 'You can only update enquiries for your assigned branch admin.' });
+      }
+    }
     const enquiry = await Enquiry.findByIdAndUpdate(req.params.id, { $set: { status } }, { returnDocument: 'after' }).lean();
     if (!enquiry) return res.status(404).json({ error: 'Enquiry not found.' });
     res.json({ enquiry });
+  });
+
+  router.post('/owner/enquiries/:id/delete', requireAccess('manageEnquiries'), async (req, res) => {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+      return res.status(400).json({ error: 'Choose a valid enquiry.' });
+    }
+    if (req.isStaff) {
+      const target = await Enquiry.findById(req.params.id).select('branch').lean();
+      if (!target) return res.status(404).json({ error: 'Enquiry not found.' });
+      if (target.branch && !sameBranch(target.branch, req.attendanceBranch)) {
+        return res.status(403).json({ error: 'You can only delete enquiries for your assigned branch admin.' });
+      }
+    }
+    const removed = await Enquiry.findByIdAndDelete(req.params.id).select('_id').lean();
+    if (!removed) return res.status(404).json({ error: 'Enquiry not found.' });
+    res.json({ deleted: true, id: String(removed._id) });
   });
 }

@@ -181,7 +181,7 @@ export function registerAuth(app) {
         /^\/owner\/students\/[^/]+\/documents$/.test(req.path)) {
       return parseDocumentsForm(req, res, next);
     }
-    if (req.path === '/owner/seats/delete' || req.path === '/owner/branches' || req.path === '/owner/branches/edit') {
+    if (req.path === '/owner/seats/delete' || req.path === '/owner/branches' || req.path === '/owner/branches/edit' || req.path === '/owner/registration-settings') {
       return parseSeatDeletion(req, res, next);
     }
     const parse = ['/student/register', '/student/profile'].includes(req.path) ? parseDocumentsForm : parseAuth;
@@ -208,10 +208,36 @@ export function registerAuth(app) {
     if (req.path.startsWith('/owner/')) return requireRole('superadmin')(req, res, next);
     const staff = await readStaff(req);
     if (!staff) return res.status(403).json({ error: 'Attendance access is required.' });
+    req.isOwner = false;
+    req.isStaff = true;
     req.staffPermissions = staff.permissions ?? legacyStaffPermissions;
     req.attendanceBranch = staff.branch || '';
     req.staffEmail = staff._id;
     next();
+  }
+
+  function requireAccess(...required) {
+    return async (req, res, next) => {
+      const ownerSession = await readSession(req, 'superadmin');
+      if (ownerSession) {
+        req.identity = ownerSession;
+        req.isOwner = true;
+        req.isStaff = false;
+        return next();
+      }
+      const staff = await readStaff(req);
+      if (!staff) return res.status(401).json({ error: 'Sign in to continue.' });
+      const permissions = staff.permissions ?? legacyStaffPermissions;
+      if (required.length && !required.some((permission) => permissions.includes(permission))) {
+        return res.status(403).json({ error: 'You do not have permission for this action.' });
+      }
+      req.isOwner = false;
+      req.isStaff = true;
+      req.staffPermissions = permissions;
+      req.attendanceBranch = staff.branch || '';
+      req.staffEmail = staff._id;
+      next();
+    };
   }
 
   router.post('/owner', async (req, res) => {
@@ -307,82 +333,103 @@ export function registerAuth(app) {
     const account = typeof email === 'string' && email.length <= 254 ? email.trim().toLowerCase() : '';
     if (account) attempt.staffAccounts.set(account, (attempt.staffAccounts.get(account) ?? 0) + 1);
     if (!account || typeof password !== 'string' || password.length > 128) {
-      return res.status(401).json({ error: 'Invalid staff email or password.' });
+      return res.status(401).json({ error: 'Invalid management email or password.' });
     }
     const grant = await AttendanceStaff.findById(account).select('+passwordSalt +passwordHash').lean();
     const derived = await derivePassword(password, grant?.passwordSalt ?? 'unconfigured-staff', 64);
     if (!grant?.passwordHash || !timingSafeEqual(derived, Buffer.from(grant.passwordHash, 'hex'))) {
-      return res.status(401).json({ error: 'Invalid staff email or password.' });
+      return res.status(401).json({ error: 'Invalid management email or password.' });
     }
     attempts.delete(key);
     if (!grant.branch?.trim()) {
       await revokeSession(req, 'staff');
       return res.status(403).json({
-        error: 'Your account is not assigned to any branch yet. Ask the owner to assign you to a branch.',
+        error: 'Your account is not assigned to any branch admin yet. Ask the owner to assign you to a branch admin.',
       });
     }
     await startSession(req, res, { role: 'staff', email: grant._id, staffVersion: grant.passwordSalt });
-    res.json({ role: 'staff', email: grant._id, name: grant.name ?? '', branch: grant.branch ?? '' });
+    res.json({
+      role: 'staff', email: grant._id, name: grant.name ?? '', branch: grant.branch ?? '',
+      permissions: grant.permissions ?? legacyStaffPermissions,
+    });
   });
 
   router.get('/staff/session', async (req, res) => {
     const grant = await readStaff(req);
-    res.json(grant ? { role: 'staff', email: grant._id, name: grant.name ?? '', branch: grant.branch ?? '' } : { role: null });
+    res.json(grant ? {
+      role: 'staff', email: grant._id, name: grant.name ?? '', branch: grant.branch ?? '',
+      permissions: grant.permissions ?? legacyStaffPermissions,
+    } : { role: null });
   });
 
-  router.get('/owner/attendance-staff', requireRole('superadmin'), async (_req, res) => {
-    const grants = await AttendanceStaff.find().sort({ branch: 1, _id: 1 }).lean();
+  router.get('/owner/attendance-staff', requireAccess('management', 'branches'), async (req, res) => {
+    const filter = req.isStaff ? { branch: req.attendanceBranch } : {};
+    const grants = await AttendanceStaff.find(filter).sort({ branch: 1, _id: 1 }).lean();
     res.json({ staff: grants.map(staffView) });
   });
 
-  router.get('/owner/attendance-staff/:email/documents/:kind', requireRole('superadmin'), async (req, res) => {
+  router.get('/owner/attendance-staff/:email/documents/:kind', requireAccess('management'), async (req, res) => {
     const field = req.params.kind === 'aadhaar' ? 'aadhaarPhoto' : req.params.kind === 'pan' ? 'panPhoto' : null;
     if (!field) return res.sendStatus(404);
-    const staff = await AttendanceStaff.findById(req.params.email.trim().toLowerCase()).select('+' + field).lean();
-    if (!staff?.[field]) return res.sendStatus(404);
+    const staff = await AttendanceStaff.findById(req.params.email.trim().toLowerCase()).select('branch +' + field).lean();
+    if (!staff?.[field] || (req.isStaff && staff.branch !== req.attendanceBranch)) return res.sendStatus(404);
     sendPhoto(res, staff[field]);
   });
 
-  router.post('/owner/attendance-staff', requireRole('superadmin'), async (req, res) => {
+  router.post('/owner/attendance-staff', requireAccess('manageStaff'), async (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      return res.status(400).json({ error: 'Enter the staff member’s email address.' });
+      return res.status(400).json({ error: 'Enter the management member’s email address.' });
+    }
+    const existingStaff = await AttendanceStaff.findById(email).select('name branch permissions').lean();
+    if (req.isStaff && existingStaff && existingStaff.branch !== req.attendanceBranch) {
+      return res.status(403).json({ error: 'You can only manage accounts in your assigned branch admin.' });
     }
     if (req.body.revoke === true) {
-      await AttendanceStaff.deleteOne({ _id: email });
+      await AttendanceStaff.deleteOne(req.isStaff ? { _id: email, branch: req.attendanceBranch } : { _id: email });
       await Session.deleteMany({ role: 'staff', email });
       return res.json({ email, revoked: true });
     }
-    const existingStaff = await AttendanceStaff.findById(email).select('name').lean();
     const hasBranch = req.body.branch !== undefined;
     let branch;
     if (hasBranch) {
       if (typeof req.body.branch !== 'string' || req.body.branch.length > 80) {
-        return res.status(400).json({ error: 'Select a configured branch.' });
+        return res.status(400).json({ error: 'Select a configured branch admin.' });
       }
       branch = req.body.branch.trim();
+      if (req.isStaff && branch !== req.attendanceBranch) {
+        return res.status(403).json({ error: 'You can only assign accounts to your own branch admin.' });
+      }
       if (branch &&
           !await mongoose.model('LibraryBranch').exists({ _id: branch.toLowerCase(), name: branch }) &&
           !await mongoose.model('LibrarySeat').exists({ branch }) &&
           !await mongoose.model('StudentProfile').exists({ 'assignment.branch': branch })) {
-        return res.status(400).json({ error: 'Select a configured branch.' });
+        return res.status(400).json({ error: 'Select a configured branch admin.' });
       }
     }
-    const permissions = req.body.permissions;
+    const rawPermissions = req.body.permissions;
+    const permissions = Array.isArray(rawPermissions)
+      ? [...new Set(rawPermissions.map((p) => p === 'revenue' ? 'finance' : p))]
+      : rawPermissions;
     if (permissions !== undefined && (!Array.isArray(permissions) ||
         permissions.some((p) => !staffPermissions.includes(p)) ||
         staffSections.some(({ key, actions }) => !permissions.includes(key) && actions.some(([id]) => permissions.includes(id))))) {
       return res.status(400).json({ error: 'Select valid permissions and their required views.' });
     }
+    if (req.isStaff && permissions !== undefined &&
+        permissions.some((p) => !req.staffPermissions.includes(p))) {
+      return res.status(403).json({ error: 'You can only grant permissions that you have.' });
+    }
+    const effectiveBranch = hasBranch ? branch : (req.isStaff && !existingStaff ? req.attendanceBranch : undefined);
     const grant = {
-      ...(hasBranch && { branch }),
+      ...(effectiveBranch !== undefined && { branch: effectiveBranch }),
       ...(permissions !== undefined && { permissions: [...new Set(permissions)] }),
     };
     const unset = {};
     if (req.body.name !== undefined || !existingStaff) {
       const name = typeof req.body.name === 'string' ? req.body.name.trim() : '';
       if (!name || name.length > 80) {
-        return res.status(400).json({ error: 'Enter the staff member’s full name (up to 80 characters).' });
+        return res.status(400).json({ error: 'Enter the management member’s full name (up to 80 characters).' });
       }
       grant.name = name;
     }
@@ -461,10 +508,10 @@ export function registerAuth(app) {
           { ...(Object.keys(grant).length && { $set: grant }), ...unsetOps },
         )
         : { matchedCount: await AttendanceStaff.exists({ _id: email, passwordHash: { $exists: true } }) ? 1 : 0 };
-      if (!updated.matchedCount) return res.status(400).json({ error: 'Set a password for this staff account.' });
+      if (!updated.matchedCount) return res.status(400).json({ error: 'Set a password for this management account.' });
     } else {
       if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
-        return res.status(400).json({ error: 'Use a staff password between 8 and 128 characters.' });
+        return res.status(400).json({ error: 'Use a management password between 8 and 128 characters.' });
       }
       const passwordSalt = randomBytes(16).toString('hex');
       const passwordHash = (await derivePassword(password, passwordSalt, 64)).toString('hex');
@@ -525,7 +572,7 @@ export function registerAuth(app) {
   registerStudentPortal(router, requireRole, origin, requireAttendanceAccess, async (googleId) => {
     const user = await User.findOne({ googleId }).select('phone').lean();
     return user?.phone;
-  });
+  }, requireAccess);
 
   router.use((error, _req, res, _next) => {
     if (error.status === 503) return res.status(503).json({ error: 'Database is unavailable.' });

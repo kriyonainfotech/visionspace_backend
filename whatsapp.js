@@ -51,8 +51,8 @@ export async function whatsappSettings() {
   return { ...values, providerConfigured: !!providerConfig() };
 }
 
-export function registerWhatsAppSettings(router, ownerOnly) {
-  router.post('/owner/whatsapp-settings', ownerOnly, async (req, res) => {
+export function registerWhatsAppSettings(router, ownerOnly, requireAccess = () => ownerOnly) {
+  router.post('/owner/whatsapp-settings', requireAccess('whatsappSettings'), async (req, res) => {
     const settings = {};
     for (const [key, defaultValue] of Object.entries(defaults)) {
       const value = req.body?.[key];

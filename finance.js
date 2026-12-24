@@ -2,14 +2,28 @@ import mongoose from 'mongoose';
 
 const categories = ['Rent', 'Electricity', 'Salary', 'Internet', 'Maintenance', 'Supplies', 'Other'];
 const paymentModes = ['Cash', 'UPI', 'Bank transfer', 'Card', 'Other'];
-const defaultAccounts = paymentModes.map((method) => ({ id: 'default:' + method, name: method, method }));
 const FinanceAccount = mongoose.model('FinanceAccount', new mongoose.Schema({
   _id: String,
   name: { type: String, required: true },
   nameKey: { type: String, unique: true, sparse: true },
   method: { type: String, enum: paymentModes, required: true },
   openingPaise: { type: Number, required: true },
+  branch: { type: String, default: '' },
   archivedAt: Date,
+}, { timestamps: true }));
+const TransferRevision = mongoose.model('FinanceTransferRevision', new mongoose.Schema({
+  _id: String, revision: Number,
+}));
+const Transfer = mongoose.model('FinanceTransfer', new mongoose.Schema({
+  _id: String,
+  sourceId: { type: String, required: true },
+  sourceName: { type: String, required: true },
+  sourceBranch: { type: String, default: '' },
+  destinationId: { type: String, required: true },
+  destinationName: { type: String, required: true },
+  branch: { type: String, required: true },
+  amountPaise: { type: Number, required: true, min: 1 },
+  date: { type: String, required: true },
 }, { timestamps: true }));
 const FinanceCategory = mongoose.model('FinanceCategory', new mongoose.Schema({
   _id: String,
@@ -31,51 +45,85 @@ const expenseSchema = new mongoose.Schema({
 const Expense = mongoose.model('FinanceExpense', expenseSchema);
 const labelKey = (label) => label.toLowerCase();
 const cleanLabel = (value) => typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
-const accountOption = ({ _id, name, method }) => ({ id: _id, name, method });
+const sameBranch = (left = '', right = '') => labelKey(left) === labelKey(right);
+const scopedName = (branch, name) => JSON.stringify([labelKey(branch), labelKey(name)]);
+const defaultId = (method, branch) => 'default:' + method + (branch ? ':' + labelKey(branch) : '');
 
-async function accountCatalog() {
-  const saved = await FinanceAccount.find().sort({ name: 1 }).lean();
-  const accounts = new Map(defaultAccounts.map((account) => [account.id,
-    { ...account, openingPaise: 0, builtIn: true }]));
-  for (const record of saved) {
-    accounts.set(record._id, {
-      ...accounts.get(record._id), ...accountOption(record), openingPaise: record.openingPaise,
-      archived: Boolean(record.archivedAt), version: record.updatedAt,
-    });
+async function accountCatalog(branches = [], session = null) {
+  const saved = await FinanceAccount.find().session(session).sort({ name: 1 }).lean();
+  const accounts = saved.map((record) => ({
+    id: record._id, name: record.name, method: record.method, openingPaise: record.openingPaise,
+    branch: record.branch ?? '', builtIn: record._id.startsWith('default:'),
+    archived: Boolean(record.archivedAt), version: record.updatedAt,
+  }));
+  const owners = new Map(['', ...branches, ...accounts.map(({ branch }) => branch)]
+    .map((branch) => [labelKey(branch), branch]));
+  for (const branch of owners.values()) {
+    const owned = accounts.filter((account) => sameBranch(account.branch, branch));
+    for (const method of paymentModes) {
+      if (owned.some((account) => account.builtIn && account.method === method)) continue;
+      if (owned.some((account) => !account.archived && labelKey(account.name) === labelKey(method))) continue;
+      const standardId = defaultId(method, branch);
+      const id = accounts.some((account) => account.id === standardId) ? 'default:replacement:' + standardId : standardId;
+      accounts.push({ id, name: method, method, openingPaise: 0, branch, builtIn: true });
+    }
   }
-  return [...accounts.values()];
+  return accounts;
 }
 
-export async function paymentAccountOptions() {
-  return (await accountCatalog()).filter(({ archived }) => !archived).map(({ id, name, method }) => ({ id, name, method }));
+export async function paymentAccountOptions(branch = '') {
+  const catalog = await accountCatalog(branch ? [branch] : []);
+  return catalog.filter((account) => !account.archived && sameBranch(account.branch, branch))
+    .map(({ id, name, method, branch }) => ({ id, name, method, branch }));
 }
 
-export async function resolvePaymentAccount(id, legacyMethod, allowArchived = false) {
-  if (id === undefined) id = 'default:' + legacyMethod;
-  if (typeof id !== 'string' || !id || id.length > 220) return null;
-  const builtin = defaultAccounts.find((account) => account.id === id);
-  const saved = await FinanceAccount.findById(id).select('name method archivedAt').lean();
-  if ((!saved && !builtin) || (saved?.archivedAt && !allowArchived)) return null;
-  if (builtin) {
-    return { method: builtin.method, ...(saved?.name && saved.name !== builtin.name && { accountName: saved.name }) };
+function accountForEntry(catalog, { accountId, method, branch }) {
+  if (accountId) {
+    const saved = catalog.find(({ id }) => id === accountId);
+    if (!branch || !saved?.builtIn || saved.version || accountId !== defaultId(saved.method, '')) return saved;
+    // Older bank receipts used the unscoped default ID even for branch payments.
+    method = saved.method;
   }
-  return { method: saved.method, accountId: saved._id, accountName: saved.name };
+  return catalog.find((account) => account.builtIn && account.method === method && sameBranch(account.branch, branch))
+    ?? catalog.find((account) => !account.archived && sameBranch(account.branch, branch) &&
+      labelKey(account.name) === labelKey(method));
+}
+
+export async function resolvePaymentAccount(id, legacyMethod, branch, allowArchived = false) {
+  if (id !== undefined && (typeof id !== 'string' || !id || id.length > 220)) return null;
+  const catalog = await accountCatalog([branch]);
+  const account = id === undefined ? accountForEntry(catalog, { method: legacyMethod, branch })
+    : catalog.find((item) => item.id === id);
+  if (!account || !sameBranch(account.branch, branch) || (account.archived && !allowArchived)) return null;
+  return { method: account.method, accountId: account.id, accountName: account.name };
 }
 
 function accountMovements(path = '') {
+  const branch = path ? { $ifNull: ['$payments.branch', '$bookingBranch', {
+    $cond: [
+      { $and: [
+        { $ne: [{ $ifNull: ['$payments.membership.validFrom', ''] }, ''] },
+        { $eq: ['$payments.membership.validFrom', '$assignment.validFrom'] },
+        { $eq: ['$payments.membership.validUntil', '$assignment.validUntil'] },
+      ] },
+      '$assignment.branch', '',
+    ],
+  }] } : { $ifNull: ['$branch', ''] };
   return { $group: {
     _id: {
       accountId: { $ifNull: ['$' + path + 'accountId', null] },
+      branch,
       method: { $ifNull: ['$' + path + 'method', ''] },
     },
     amount: { $sum: '$' + path + 'amountPaise' },
   } };
 }
 
-function totalsByAccount(groups) {
+function totalsByAccount(groups, catalog) {
   const totals = new Map();
-  for (const { _id: { accountId, method }, amount } of groups) {
-    const key = accountId || 'default:' + method;
+  for (const { _id, amount } of groups) {
+    const key = accountForEntry(catalog, _id)?.id;
+    if (!key) continue;
     totals.set(key, (totals.get(key) ?? 0) + amount);
   }
   return totals;
@@ -87,17 +135,36 @@ function accountDetails(body, builtInMethod) {
   const openingBalance = body?.openingBalance;
   if (!name || name.length > 70 || !paymentModes.includes(method) ||
       typeof openingBalance !== 'string' || !/^-?\d{1,7}(?:\.\d{1,2})?$/.test(openingBalance)) return null;
-  return { name, nameKey: labelKey(name), method, openingPaise: Math.round(Number(openingBalance) * 100) };
+  return { name, method, openingPaise: Math.round(Number(openingBalance) * 100) };
 }
 
-async function accountNameAvailable(nameKey, id) {
-  const accounts = await accountCatalog();
-  if (accounts.some((account) => !account.archived && account.id !== id && labelKey(account.name) === nameKey)) {
-    return false;
+async function accountNameAvailable(details, id) {
+  const accounts = await accountCatalog([details.branch]);
+  return !accounts.some((account) => !account.archived && account.id !== id &&
+    sameBranch(account.branch, details.branch) && labelKey(account.name) === labelKey(details.name));
+}
+
+export async function renameFinanceAccounts(oldName, newName) {
+  const saved = await FinanceAccount.find({ branch: oldName }).lean();
+  const renamed = new Map();
+  for (const method of paymentModes) {
+    const id = defaultId(method, oldName);
+    if (!saved.some((account) => account._id.startsWith('default:') && account.method === method)) {
+      renamed.set(id, defaultId(method, newName));
+    }
   }
-  // Older archived accounts can still carry a key from when their name was reserved.
-  await FinanceAccount.updateMany({ nameKey, archivedAt: { $type: 'date' } }, { $unset: { nameKey: 1 } }, { timestamps: false });
-  return true;
+  const updates = saved.map((account) => FinanceAccount.updateOne({ _id: account._id, branch: oldName }, {
+    $set: { branch: newName, ...(!account.archivedAt && { nameKey: scopedName(newName, account.name) }) },
+  }));
+  for (const [id, nextId] of renamed) {
+    updates.push(
+      Expense.updateMany({ branch: oldName, accountId: id }, { $set: { accountId: nextId } }),
+      Transfer.updateMany({ sourceBranch: oldName, sourceId: id }, { $set: { sourceId: nextId } }),
+      Transfer.updateMany({ branch: oldName, destinationId: id }, { $set: { destinationId: nextId } }),
+    );
+  }
+  await Promise.all(updates);
+  return renamed;
 }
 
 const iso = (date) => date.toISOString().slice(0, 10);
@@ -133,6 +200,7 @@ function paymentEntry(student) {
     title: student.name || 'Student payment',
     category: 'Membership fee',
     method: payment.method || 'Unspecified',
+    accountId: payment.accountId,
     accountName: payment.accountName,
     amountPaise: payment.amountPaise,
     studentId: String(student._id),
@@ -170,37 +238,123 @@ export async function financePayments(Student, dateRange) {
   return payments.map(paymentEntry);
 }
 
-export function registerFinance(router, ownerOnly, { branchNames, findBranch, Student, today, validDate, paymentAmount }) {
-  router.get('/owner/finance/accounts', ownerOnly, async (_req, res) => {
-    const [catalog, collections, expenses] = await Promise.all([
-      accountCatalog(),
+export function registerFinance(router, ownerOnly, { branchNames, findBranch, Student, today, validDate, paymentAmount, serializeUpdates, requireAccess = () => ownerOnly }) {
+
+  async function accountBalances(branches, session = null) {
+    const queries = [
+      accountCatalog(branches, session),
       Student.aggregate([
         { $match: { payments: { $elemMatch: { voidedAt: null, amountPaise: { $gt: 0 } } } } },
         { $unwind: '$payments' },
         { $match: { 'payments.voidedAt': null, 'payments.amountPaise': { $gt: 0 } } },
+        { $set: { bookingBranch: { $first: { $map: {
+          input: { $filter: { input: { $ifNull: ['$paymentRequests', []] }, as: 'request',
+            cond: { $eq: ['$$request._id', '$payments._id'] } } },
+          as: 'request', in: '$$request.booking.branch',
+        } } } } },
         accountMovements('payments.'),
-      ]),
-      Expense.aggregate([{ $match: { voidedAt: null } }, accountMovements()]),
-    ]);
-    const received = totalsByAccount(collections);
-    const spent = totalsByAccount(expenses);
-    const accounts = catalog.map((account) => {
+      ]).session(session),
+      Expense.aggregate([{ $match: { voidedAt: null } }, accountMovements()]).session(session),
+      Transfer.aggregate([
+        { $project: { movements: [
+          { id: '$sourceId', amount: { $multiply: ['$amountPaise', -1] } },
+          { id: '$destinationId', amount: '$amountPaise' },
+        ] } },
+        { $unwind: '$movements' },
+        { $group: { _id: '$movements.id', amount: { $sum: '$movements.amount' } } },
+      ]).session(session),
+    ];
+    // MongoDB sessions require sequential operations inside a transaction.
+    const [catalog, collections, expenses, transfers] = session
+      ? [await queries[0], await queries[1], await queries[2], await queries[3]]
+      : await Promise.all(queries);
+    const received = totalsByAccount(collections, catalog);
+    const spent = totalsByAccount(expenses, catalog);
+    const net = new Map(transfers.map(({ _id, amount }) => [_id, amount]));
+    return catalog.map((account) => {
       const receivedPaise = received.get(account.id) ?? 0;
       const spentPaise = spent.get(account.id) ?? 0;
-      return { ...account, receivedPaise, spentPaise, balancePaise: account.openingPaise + receivedPaise - spentPaise };
+      const balancePaise = account.openingPaise + receivedPaise - spentPaise + (net.get(account.id) ?? 0);
+      return { ...account, receivedPaise, spentPaise, balancePaise };
     });
-    res.json({ accounts, paymentModes });
+  }
+
+  router.get('/owner/finance/accounts', requireAccess('finance', 'revenue'), async (req, res) => {
+    if (req.isStaff && !req.attendanceBranch) return res.sendStatus(403);
+    const branches = req.isStaff ? [] : await branchNames();
+    const accounts = await accountBalances(req.isStaff ? [req.attendanceBranch] : branches);
+    res.json({ accounts: req.isStaff ? accounts.filter((account) => sameBranch(account.branch, req.attendanceBranch)) : accounts,
+      paymentModes, branches });
   });
 
-  router.post('/owner/finance/accounts', ownerOnly, async (req, res) => {
+  router.get('/owner/finance/transfers', ownerOnly, async (req, res) => {
+    const branches = await branchNames();
+    const [accounts, transfers] = await Promise.all([
+      accountBalances(branches), Transfer.find().sort({ createdAt: -1, _id: -1 }).lean(),
+    ]);
+    res.json({ accounts: accounts.filter((account) => !account.archived), branches, transfers });
+  });
+
+  router.post('/owner/finance/transfers', ownerOnly, async (req, res) => {
+    const { id, sourceId, sourceBranch = '', destinationId, branch, amount } = req.body ?? {};
+    const amountPaise = paymentAmount(amount);
+    if (typeof id !== 'string' || !recordId.test(id) || !amountPaise ||
+        typeof sourceId !== 'string' || typeof sourceBranch !== 'string' ||
+        typeof destinationId !== 'string' || sourceId === destinationId || !cleanLabel(branch)) {
+      return res.status(400).json({ error: 'Choose both accounts and enter a positive transfer amount.' });
+    }
+    await Transfer.init();
+    const result = await serializeUpdates(TransferRevision, [sourceId], async (session) => {
+      const existing = await Transfer.findById(id).session(session).lean();
+      if (existing) {
+        if (existing.sourceId === sourceId && existing.destinationId === destinationId &&
+            sameBranch(existing.sourceBranch, sourceBranch) &&
+            sameBranch(existing.branch, branch) && existing.amountPaise === amountPaise) {
+          return { saved: true };
+        }
+        return { error: 'This transfer ID has already been used.' };
+      }
+      const accounts = await accountBalances([sourceBranch, branch], session);
+      const source = accounts.find((account) => account.id === sourceId && !account.archived);
+      const destination = accounts.find((account) => account.id === destinationId && !account.archived);
+      if (!source || !sameBranch(source.branch, sourceBranch) || (sourceBranch && !await findBranch(sourceBranch))) {
+        return { error: 'Choose an active account belonging to the selected source owner.' };
+      }
+      if (!destination || !sameBranch(destination.branch, branch) || !await findBranch(branch)) {
+        return { error: 'Choose an active account belonging to the selected destination branch.' };
+      }
+      if (amountPaise > source.balancePaise) return { error: 'Insufficient balance in the source account.' };
+      await new Transfer({
+        _id: id, sourceId, sourceName: source.name, sourceBranch: source.branch,
+        destinationId, destinationName: destination.name,
+        branch: destination.branch, amountPaise, date: today(),
+      }).save({ session });
+      return { saved: true };
+    });
+    if (result.error) return res.status(409).json(result);
+    res.json(result);
+  });
+
+  async function setAccountBranch(req, details, saved) {
+    const branch = req.body.branch ?? saved?.branch ?? req.attendanceBranch ?? '';
+    if (typeof branch !== 'string' || (req.isStaff && !sameBranch(branch, req.attendanceBranch))) return false;
+    details.branch = branch ? await findBranch(branch) : '';
+    if (details.branch === undefined) return false;
+    details.nameKey = scopedName(details.branch, details.name);
+    return true;
+  }
+
+  router.post('/owner/finance/accounts', requireAccess('manageAccounts'), async (req, res) => {
+    if (req.isStaff && !req.attendanceBranch) return res.sendStatus(403);
     const details = accountDetails(req.body);
     if (!details) {
       return res.status(400).json({ error: 'Enter an account name, a payment method and an opening balance.' });
     }
-    const nameConflict = 'An active account with that name already exists.';
+    if (!await setAccountBranch(req, details)) return res.status(400).json({ error: 'Choose a valid account owner.' });
+    const nameConflict = 'This owner already has an active account with that name.';
     try {
       await FinanceAccount.init();
-      if (!await accountNameAvailable(details.nameKey)) return res.status(409).json({ error: nameConflict });
+      if (!await accountNameAvailable(details)) return res.status(409).json({ error: nameConflict });
       await FinanceAccount.create({ _id: new mongoose.Types.ObjectId().toString(), ...details });
       res.status(201).json({ saved: true });
     } catch (error) {
@@ -209,13 +363,15 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     }
   });
 
-  router.post('/owner/finance/accounts/update', ownerOnly, async (req, res) => {
+  router.post('/owner/finance/accounts/update', requireAccess('manageAccounts'), async (req, res) => {
     const { id, action, version } = req.body ?? {};
     if (typeof id !== 'string' || !id || id.length > 220 || !['edit', 'archive', 'restore'].includes(action)) {
       return res.status(400).json({ error: 'Choose a valid account and action.' });
     }
-    const builtin = defaultAccounts.find((account) => account.id === id);
     const saved = await FinanceAccount.findById(id).lean();
+    const builtin = (await accountCatalog(await branchNames())).find((account) => account.builtIn && account.id === id);
+    const current = saved ?? builtin;
+    if (req.isStaff && (!req.attendanceBranch || !sameBranch(current?.branch, req.attendanceBranch))) return res.sendStatus(403);
     if (!saved && !builtin) return res.status(404).json({ error: 'Account not found.' });
     const conflict = 'The account changed. Reload the accounts and try again.';
     if ((saved?.updatedAt?.toISOString() ?? null) !== (version ?? null)) {
@@ -226,21 +382,26 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
       if (saved?.archivedAt) return res.status(409).json({ error: 'Restore this account before editing it.' });
       changes = accountDetails(req.body, builtin?.method);
       if (!changes) return res.status(400).json({ error: 'Enter an account name, payment method and opening balance.' });
+      if (!await setAccountBranch(req, changes, current)) return res.status(400).json({ error: 'Choose a valid account owner.' });
+      if (builtin && !sameBranch(builtin.branch, changes.branch)) {
+        return res.status(400).json({ error: 'Choose a custom account to change its owner.' });
+      }
     } else if (action === 'archive') {
       changes = { archivedAt: new Date() };
     } else {
-      changes = { archivedAt: null, nameKey: labelKey(saved?.name ?? builtin.name) };
+      changes = { archivedAt: null, name: current.name, branch: current.branch ?? '',
+        nameKey: scopedName(current.branch ?? '', current.name) };
     }
     const defaults = !saved && builtin
-      ? { name: builtin.name, method: builtin.method, openingPaise: 0 }
+      ? { name: builtin.name, method: builtin.method, branch: builtin.branch, openingPaise: 0 }
       : {};
     const filter = { _id: id, updatedAt: saved?.updatedAt ?? { $exists: false } };
     const nameConflict = action === 'restore'
       ? 'An active account already uses this name. Rename or delete that account before restoring this one.'
-      : 'An active account with that name already exists.';
+      : 'This owner already has an active account with that name.';
     try {
       await FinanceAccount.init();
-      if (changes.nameKey && !await accountNameAvailable(changes.nameKey, id)) {
+      if (changes.nameKey && !await accountNameAvailable(changes, id)) {
         return res.status(409).json({ error: nameConflict });
       }
       const update = { $set: { ...defaults, ...changes }, ...(action === 'archive' && { $unset: { nameKey: 1 } }) };
@@ -253,7 +414,7 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     }
   });
 
-  router.post('/owner/finance/categories', ownerOnly, async (req, res) => {
+  router.post('/owner/finance/categories', requireAccess('manageCategories'), async (req, res) => {
     const name = cleanLabel(req.body?.name);
     if (!name || name.length > 60) return res.status(400).json({ error: 'Enter a category name up to 60 characters.' });
     const key = labelKey(name);
@@ -262,37 +423,48 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     res.json({ category: categories.find((category) => labelKey(category) === key) ?? saved.name });
   });
 
-  router.get('/owner/finance', ownerOnly, async (req, res) => {
+  router.get('/owner/finance', requireAccess('finance', 'revenue'), async (req, res) => {
     const { period = 'monthly', anchor = today() } = req.query;
     if (!['daily', 'weekly', 'monthly'].includes(period) || !validDate(anchor) || anchor > today()) {
       return res.status(400).json({ error: 'Choose a report date up to today and a valid period.' });
     }
     const { start, end } = financePeriod(period, anchor);
     const dateRange = { $gte: start, $lte: end };
-    const [payments, expenses, seatBranches, expenseBranches, historicalCategories, savedCategories, accounts] = await Promise.all([
+    if (req.isStaff && !req.attendanceBranch) return res.sendStatus(403);
+    const [payments, expenses, seatBranches, expenseBranches, historicalCategories, savedCategories] = await Promise.all([
       financePayments(Student, dateRange),
       Expense.find({ date: dateRange, voidedAt: null }).lean(),
       branchNames(),
       Expense.distinct('branch', { voidedAt: null }),
       Expense.distinct('category', { voidedAt: null }),
       FinanceCategory.find().select('name').lean(),
-      paymentAccountOptions(),
     ]);
 
-    const entries = [...payments, ...expenses.map(expenseEntry)].sort((a, b) =>
+    const allEntries = [...payments, ...expenses.map(expenseEntry)].sort((a, b) =>
       b.date.localeCompare(a.date) || a.type.localeCompare(b.type) || a._id.localeCompare(b._id));
-    const branches = [...new Map([...seatBranches, ...expenseBranches, ...entries.map(({ branch }) => branch)]
+    const accounts = await accountCatalog([...seatBranches, ...expenseBranches, ...payments.map(({ branch }) => branch)]);
+    const entries = allEntries.filter((entry) => !req.isStaff || sameBranch(entry.branch, req.attendanceBranch))
+      .map((entry) => {
+        const account = accountForEntry(accounts, entry);
+        return { ...entry, accountId: account?.id ?? entry.accountId ?? defaultId(entry.method, entry.branch),
+          accountName: account?.name ?? entry.accountName,
+          accountOwner: account?.branch ?? entry.branch };
+      });
+    const allBranches = [...new Map([...seatBranches, ...expenseBranches, ...allEntries.map(({ branch }) => branch)]
       .filter(Boolean).map((branch) => [branch.toLowerCase(), branch])).values()].sort((a, b) => a.localeCompare(b));
+    const branches = req.isStaff ? [req.attendanceBranch] : allBranches;
+    const activeBranches = req.isStaff ? [req.attendanceBranch] : seatBranches;
     const categoryOptions = new Map();
     for (const name of [...categories, ...savedCategories.map(({ name }) => name), ...historicalCategories]) {
       const key = labelKey(name);
       if (!categoryOptions.has(key)) categoryOptions.set(key, name);
     }
-    res.json({ period, start, end, branches, activeBranches: seatBranches, entries, paymentModes, accounts,
+    res.json({ period, start, end, branches, activeBranches, entries, paymentModes, allowShared: !req.isStaff,
+      accounts: accounts.filter((account) => !account.archived && (!req.isStaff || sameBranch(account.branch, req.attendanceBranch))),
       categories: [...categoryOptions.values()].sort((a, b) => a.localeCompare(b)), today: today() });
   });
 
-  router.post('/owner/finance/expense', ownerOnly, async (req, res) => {
+  router.post('/owner/finance/expense', requireAccess('addExpense'), async (req, res) => {
     const { id, date, category, method, accountId, amount, version } = req.body ?? {};
     const label = typeof category === 'string' ? category.trim() : '';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
@@ -301,18 +473,23 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     if (typeof id !== 'string' || !recordId.test(id) || !validDate(date) || date > today() ||
         !label || label.length > 60 || description.length > 250 ||
         !amountPaise || requestedBranch === null || requestedBranch.length > 80) {
-      return res.status(400).json({ error: 'Enter a valid expense date, category, branch, payment method and amount.' });
+      return res.status(400).json({ error: 'Enter a valid expense date, category, branch admin, payment method and amount.' });
     }
     const existing = await Expense.findById(id).lean();
-    const selectedId = accountId ?? 'default:' + method;
-    const existingId = existing && (existing.accountId ?? 'default:' + existing.method);
-    const account = await resolvePaymentAccount(accountId, method, version !== undefined && selectedId === existingId);
-    if (!account) return res.status(400).json({ error: 'Choose a valid payment account.' });
+    if (req.isStaff && existing && !sameBranch(existing.branch, req.attendanceBranch)) {
+      return res.status(403).json({ error: 'You can only edit expenses for your assigned branch admin.' });
+    }
+    if (req.isStaff && (!req.attendanceBranch || !sameBranch(requestedBranch, req.attendanceBranch))) {
+      return res.status(403).json({ error: 'You can only record expenses for your assigned branch admin.' });
+    }
     let branch = '';
     if (requestedBranch) {
       branch = await findBranch(requestedBranch) ?? (existing?.branch === requestedBranch ? existing.branch : '');
-      if (!branch) return res.status(400).json({ error: 'Choose a configured branch or a shared expense.' });
+      if (!branch) return res.status(400).json({ error: 'Choose a configured branch admin or a shared expense.' });
     }
+    const account = await resolvePaymentAccount(accountId, method, branch,
+      version !== undefined && existing?.accountId === accountId);
+    if (!account) return res.status(400).json({ error: 'Choose an account for this branch or shared expense.' });
     const values = { date, branch, category: label, description, ...account, amountPaise };
     if (version !== undefined) {
       if (typeof version !== 'string' || !Number.isFinite(Date.parse(version))) {
@@ -341,10 +518,16 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     }
   });
 
-  router.post('/owner/finance/expense/:id/void', ownerOnly, async (req, res) => {
+  router.post('/owner/finance/expense/:id/void', requireAccess('addExpense'), async (req, res) => {
     const { version } = req.body ?? {};
     if (!recordId.test(req.params.id) || typeof version !== 'string' || !Number.isFinite(Date.parse(version))) {
       return res.status(400).json({ error: 'Reload the expense before removing it.' });
+    }
+    if (req.isStaff) {
+      const existing = await Expense.findById(req.params.id).select('branch').lean();
+      if (existing && !sameBranch(existing.branch, req.attendanceBranch)) {
+        return res.status(403).json({ error: 'You can only remove expenses for your assigned branch admin.' });
+      }
     }
     const saved = await Expense.findOneAndUpdate({ _id: req.params.id, voidedAt: null, updatedAt: new Date(version) },
       { $set: { voidedAt: new Date() } }, { returnDocument: 'after' }).lean();
