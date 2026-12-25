@@ -33,6 +33,7 @@ export const staffSections = [
     ['addExpense', 'Add, edit and remove expenses'],
     ['manageCategories', 'Add expense categories'],
     ['manageAccounts', 'Create, edit and archive payment accounts'],
+    ['transferFunds', 'Transfer between payment accounts'],
   ] },
   { key: 'enquiries', title: 'Enquiries', actions: [
     ['manageEnquiries', 'Mark enquiries contacted or new'],
