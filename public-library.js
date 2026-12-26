@@ -3,7 +3,7 @@ import mongoose from 'mongoose';
 import { indianMobileMessage, indianPhoneMessage, normalizeIndianMobile, normalizeIndianPhone } from './shared/indian-phone.mjs';
 
 const settingsId = 'public-library';
-const photoSlots = ['hero', 'second', 'third'];
+const photoSlots = ['hero', 'hero-card', 'second', 'third'];
 const periods = new Map();
 const throttlePeriod = 60 * 60_000;
 const requestIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -11,8 +11,15 @@ const requestIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3
 const defaultHeroTagline = 'Vision Space Reading Hall';
 const defaultHeroTitle = 'A calm space built for deep focus.';
 const defaultHeroSubtitle = 'Dedicated reading desks, flexible daily shifts, and a clean digital portal for your assigned seat, membership, and payment receipts.';
+const defaultHeroLogoCaption = '';
+const defaultMemberCardEyebrow = 'For members';
+const defaultMemberCardTitle = 'Student portal';
+const defaultMemberCardDescription = 'Check your assigned seat, membership dates, and download fee receipts anytime.';
+const defaultMemberCardCta = 'Open student login';
 const defaultAboutHeading = 'Designed for consistent daily study.';
 const defaultAbout = 'Vision Space is a reading hall for independent study, exam preparation and building a consistent study routine. Enquire about seating, shifts and membership at your preferred branch admin.';
+const defaultEnquiryHeading = 'Reserve or ask about a seat.';
+const defaultEnquirySubtitle = 'Share your preferred shift or write your own timing. Our library team will reach out with availability.';
 const defaultFooterTagline = 'Self-study reading hall with assigned seating and flexible daily shifts.';
 const defaultFacilityItems = [
   { title: 'Quiet reading space', description: 'A calm shared hall built for independent study and exam preparation.' },
@@ -31,11 +38,18 @@ const Site = mongoose.model('PublicLibrarySettings', new mongoose.Schema({
   heroTagline: String,
   heroTitle: String,
   heroSubtitle: String,
+  heroLogoCaption: String,
+  memberCardEyebrow: String,
+  memberCardTitle: String,
+  memberCardDescription: String,
+  memberCardCta: String,
   aboutHeading: String,
   about: String,
   facilities: [String],
   facilityItems: [{ _id: false, title: String, description: String }],
   steps: [{ _id: false, title: String, description: String }],
+  enquiryHeading: String,
+  enquirySubtitle: String,
   address: String,
   callPhone: String,
   whatsappPhone: String,
@@ -80,11 +94,18 @@ async function getSite() {
     heroTagline: site?.heroTagline ?? defaultHeroTagline,
     heroTitle: site?.heroTitle ?? defaultHeroTitle,
     heroSubtitle: site?.heroSubtitle ?? defaultHeroSubtitle,
+    heroLogoCaption: site?.heroLogoCaption ?? defaultHeroLogoCaption,
+    memberCardEyebrow: site?.memberCardEyebrow ?? defaultMemberCardEyebrow,
+    memberCardTitle: site?.memberCardTitle ?? defaultMemberCardTitle,
+    memberCardDescription: site?.memberCardDescription ?? defaultMemberCardDescription,
+    memberCardCta: site?.memberCardCta ?? defaultMemberCardCta,
     aboutHeading: site?.aboutHeading ?? defaultAboutHeading,
     about: site?.about ?? defaultAbout,
     facilities: facilityItems.map(({ title }) => title),
     facilityItems,
     steps,
+    enquiryHeading: site?.enquiryHeading ?? defaultEnquiryHeading,
+    enquirySubtitle: site?.enquirySubtitle ?? defaultEnquirySubtitle,
     address: site?.address ?? '',
     callPhone: site?.callPhone ?? '',
     whatsappPhone: site?.whatsappPhone ?? '',
@@ -126,7 +147,7 @@ function limited(key, limit) {
   return false;
 }
 
-export function registerPublicLibrary(app, { branchNames, BranchShiftDefault, shifts, origin, localOrigin }) {
+export function registerPublicLibrary(app, { branchNames, branchDirectory, BranchShiftDefault, shifts, origin, localOrigin }) {
   const router = express.Router();
   router.use((_req, res, next) => {
     if (mongoose.connection.readyState !== 1) {
@@ -135,11 +156,18 @@ export function registerPublicLibrary(app, { branchNames, BranchShiftDefault, sh
     next();
   });
   router.get('/library', async (_req, res) => {
-    const [site, branches] = await Promise.all([getSite(), branchNames()]);
+    const [site, directory] = await Promise.all([
+      getSite(),
+      branchDirectory ? branchDirectory() : branchNames().then((names) => names.map((name) => ({ name }))),
+    ]);
+    const branches = directory.map(({ name }) => name);
+    const branchDetails = directory.map(({ name, address = '', phone = '', mapsUrl = '' }) => ({
+      name, address, phone, mapsUrl,
+    }));
     const settings = await BranchShiftDefault.find({ branch: { $in: branches }, shift: { $in: shifts } })
       .select(site.publishFees ? 'branch shift start end feePaise -_id' : 'branch shift -_id').lean();
     res.set('Cache-Control', 'no-store').json({
-      ...site, branches, shifts, configuredShifts: settings.map(({ branch, shift }) => ({ branch, shift })),
+      ...site, branches, branchDetails, shifts, configuredShifts: settings.map(({ branch, shift }) => ({ branch, shift })),
       rates: site.publishFees ? settings : [],
     });
   });
@@ -221,6 +249,31 @@ export function registerOwnerLibrary(router, ownerOnly, { validPhoto, requireAcc
       if (value.length > 300) return res.status(400).json({ error: 'Hero subtitle can be up to 300 characters.' });
       updates.heroSubtitle = value;
     }
+    if (has('heroLogoCaption')) {
+      const value = clean(body.heroLogoCaption);
+      if (value.length > 100) return res.status(400).json({ error: 'Logo card badge can be up to 100 characters.' });
+      updates.heroLogoCaption = value;
+    }
+    if (has('memberCardEyebrow')) {
+      const value = clean(body.memberCardEyebrow);
+      if (value.length > 60) return res.status(400).json({ error: 'Member card label can be up to 60 characters.' });
+      updates.memberCardEyebrow = value;
+    }
+    if (has('memberCardTitle')) {
+      const value = clean(body.memberCardTitle);
+      if (value.length > 80) return res.status(400).json({ error: 'Member card heading can be up to 80 characters.' });
+      updates.memberCardTitle = value;
+    }
+    if (has('memberCardDescription')) {
+      const value = clean(body.memberCardDescription);
+      if (value.length > 220) return res.status(400).json({ error: 'Member card description can be up to 220 characters.' });
+      updates.memberCardDescription = value;
+    }
+    if (has('memberCardCta')) {
+      const value = clean(body.memberCardCta);
+      if (value.length > 60) return res.status(400).json({ error: 'Member card link label can be up to 60 characters.' });
+      updates.memberCardCta = value;
+    }
     if (has('aboutHeading')) {
       const value = clean(body.aboutHeading);
       if (value.length > 140) return res.status(400).json({ error: 'About heading can be up to 140 characters.' });
@@ -235,6 +288,16 @@ export function registerOwnerLibrary(router, ownerOnly, { validPhoto, requireAcc
       const value = clean(body.footerTagline);
       if (value.length > 180) return res.status(400).json({ error: 'Footer tagline can be up to 180 characters.' });
       updates.footerTagline = value;
+    }
+    if (has('enquiryHeading')) {
+      const value = clean(body.enquiryHeading);
+      if (value.length > 120) return res.status(400).json({ error: 'Enquiry heading can be up to 120 characters.' });
+      updates.enquiryHeading = value;
+    }
+    if (has('enquirySubtitle')) {
+      const value = clean(body.enquirySubtitle);
+      if (value.length > 240) return res.status(400).json({ error: 'Enquiry description can be up to 240 characters.' });
+      updates.enquirySubtitle = value;
     }
     if (has('facilityItems')) {
       if (!Array.isArray(body.facilityItems) || body.facilityItems.length > 8) {

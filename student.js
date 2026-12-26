@@ -18,6 +18,7 @@ const paymentSchema = new mongoose.Schema({
   accountName: String,
   upiReference: String,
   voidedAt: Date,
+  hiddenFromFinanceAt: Date,
   membership: new mongoose.Schema({ validFrom: String, validUntil: String }, { _id: false }),
   settlesMembership: Boolean,
   collectionId: String,
@@ -76,6 +77,27 @@ const studentSchema = new mongoose.Schema({
   address: String,
   age: Number,
   emergencyContact: String,
+  paymentMode: String,
+  durationDays: Number,
+  daysRemaining: Number,
+  rentCol1Paise: Number,
+  rentCol2Paise: Number,
+  rentRaw: String,
+  depositPaise: Number,
+  depositCol1Paise: Number,
+  depositCol2Paise: Number,
+  isSemi: Boolean,
+  notes: String,
+  sheetFlag: String,
+  alternatePhone: String,
+  whatsappLink: String,
+  referenceSeat: String,
+  importSource: new mongoose.Schema({
+    batch: Number,
+    row: Number,
+    sheetRowLabel: String,
+    blankNameInSheet: Boolean,
+  }, { _id: false }),
   photo: { type: String, select: false },
   aadhaarPhoto: { type: String, select: false },
   panPhoto: { type: String, select: false },
@@ -143,13 +165,29 @@ const MembershipSettings = mongoose.model('MembershipSettings', new mongoose.Sch
   },
 }));
 const Branch = mongoose.model('LibraryBranch', new mongoose.Schema({ _id: String, name: { type: String, required: true },
-  address: String, contactPerson: String, phone: String,
+  address: String, contactPerson: String, phone: String, mapsUrl: String,
 }));
+
+function validMapsUrl(value) {
+  if (!value) return true;
+  if (typeof value !== 'string' || value.length > 500) return false;
+  try {
+    const url = new URL(value);
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return false;
+    const host = url.hostname.toLowerCase();
+    return host === 'maps.app.goo.gl' ||
+      host === 'maps.google.com' ||
+      (host === 'goo.gl' && url.pathname.startsWith('/maps')) ||
+      (/^(?:www\.)?google\.[a-z.]+$/.test(host) && url.pathname.startsWith('/maps'));
+  } catch {
+    return false;
+  }
+}
 
 async function branchDirectory() {
   const AttendanceStaff = mongoose.model('AttendanceStaff');
   const [registered, legacy, staffList] = await Promise.all([
-    Branch.find().select('name address contactPerson phone -_id').lean(),
+    Branch.find().select('name address contactPerson phone mapsUrl -_id').lean(),
     Seat.distinct('branch'),
     AttendanceStaff.find({ branch: { $ne: '' } }).select('_id branch').sort({ _id: 1 }).lean(),
   ]);
@@ -202,10 +240,13 @@ const checkInTimeFormat = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-
 const today = () => dayFormat.format(new Date());
 const checkInLifetime = 5 * 60_000;
 const shifts = ['Morning', 'Afternoon', 'Evening', 'Night', fullDayShift];
+const effectiveShifts = (defaults = []) => [...new Set([...shifts, ...defaults.map((entry) => entry?.shift).filter(Boolean)])];
+const validShiftName = (value) => typeof value === 'string' && value.trim().length > 0 && value.trim().length <= 60 && value.trim().toLowerCase() !== 'all';
 const shiftTimingKey = (branch, shift) => Buffer.from(JSON.stringify([branch.toLowerCase(), shift])).toString('base64url');
 const legacySeatKey = (branch, seat) => JSON.stringify([branch.toLowerCase(), seat.toLowerCase()]);
 const seatCollation = { locale: 'en', strength: 2 };
-const ownerFields = 'name email phone address age emergencyContact registrationAnswer registrationFields intakeBranch qrRegistration hasAadhaarPhoto hasPanPhoto createdAt assignment payments membershipVerification shiftTimings renewalRequestedAt +assignmentHistory';
+const ownerFields = 'name email phone address age emergencyContact paymentMode durationDays daysRemaining rentCol1Paise rentCol2Paise rentRaw depositPaise depositCol1Paise depositCol2Paise isSemi notes sheetFlag alternatePhone whatsappLink referenceSeat importSource registrationAnswer registrationFields intakeBranch qrRegistration hasAadhaarPhoto hasPanPhoto createdAt assignment payments membershipVerification shiftTimings renewalRequestedAt +assignmentHistory';
+const allowedPaymentModes = ['Cash', 'UPI', 'Bank transfer', 'Card', 'Other'];
 const registrationFieldTypes = ['text', 'textarea', 'number', 'email', 'tel', 'date', 'select', 'radio', 'checkbox', 'file'];
 const maxCustomFields = 30;
 const optionFieldTypes = new Set(['select', 'radio', 'checkbox']);
@@ -736,7 +777,7 @@ function attendanceAssignment(day, branch, shift) {
 function attendanceSelection(input) {
   const branch = shortText(input?.branch);
   const { day, shift } = input ?? {};
-  return branch && shifts.includes(shift) && validDate(day) && day <= today()
+  return branch && validShiftName(shift) && validDate(day) && day <= today()
     ? { day, branch, shift } : null;
 }
 
@@ -903,12 +944,17 @@ export function registerPublicStudentLibrary(app, origin, localOrigin) {
     const parsed = await parseStudentRegistrationBody(body, settings, { enforceRequired: true });
     if (parsed.error) return res.status(400).json({ error: parsed.error });
     const { name, email, phone, contact, intakeBranch, details } = parsed;
+    const rawPaymentMode = typeof body.paymentMode === 'string' ? body.paymentMode.trim() : '';
+    if (rawPaymentMode && !allowedPaymentModes.includes(rawPaymentMode)) {
+      return res.status(400).json({ error: 'Choose a valid mode of payment.' });
+    }
 
     await Student.init();
     if (!await Student.exists({ email }).collation({ locale: 'en', strength: 2 })) {
       try {
         await Student.create({
           googleId: placeholderId(email), loginEmail: email, email, name, ...(phone && { phone }), intakeBranch,
+          ...(rawPaymentMode && { paymentMode: rawPaymentMode }),
           qrRegistration: true, ...contact, ...details,
         });
       } catch (error) {
@@ -926,7 +972,7 @@ export function registerPublicStudentLibrary(app, origin, localOrigin) {
     });
   });
 
-  registerPublicLibrary(app, { branchNames, BranchShiftDefault, shifts, origin, localOrigin });
+  registerPublicLibrary(app, { branchNames, branchDirectory, BranchShiftDefault, shifts, origin, localOrigin });
 }
 
 function studentContactDetails({ address, age, emergencyContact }) {
@@ -1108,10 +1154,15 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     if (parsed.error) return res.status(400).json({ error: parsed.error });
     const loginEmail = normalizedEmail(email);
     const resolvedPhone = parsed.phone || sessionPhone;
+    const rawPaymentMode = typeof req.body?.paymentMode === 'string' ? req.body.paymentMode.trim() : '';
+    if (rawPaymentMode && !allowedPaymentModes.includes(rawPaymentMode)) {
+      return res.status(400).json({ error: 'Choose a valid mode of payment.' });
+    }
     const details = {
       name: parsed.name,
       ...(resolvedPhone && { phone: resolvedPhone }),
       ...(parsed.intakeBranch && { intakeBranch: parsed.intakeBranch }),
+      ...(rawPaymentMode && { paymentMode: rawPaymentMode }),
       ...parsed.contact,
       ...parsed.details,
     };
@@ -1219,8 +1270,8 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const { assignment } = assigned;
     const location = await resolveSeatFloor(assignment);
     const shift = seatQr ? assignment?.shift : checkIn.shift;
-    const matchesQr = assignment?.branch && assignment.seat && shifts.includes(assignment.shift) &&
-      shifts.includes(shift) && !['reserved', 'vacated'].includes(assignment.state) &&
+    const matchesQr = assignment?.branch && assignment.seat && validShiftName(assignment.shift) &&
+      validShiftName(shift) && !['reserved', 'vacated'].includes(assignment.state) &&
       (seatQr ? sameSeat(seatQr, location) : assignment.branch === checkIn.branch &&
         (assignment.shift === shift || assignment.shift === fullDayShift));
     const invalidAssignment = 'This QR does not match an active seat assignment for your account.';
@@ -1263,7 +1314,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const { day, shift = '', branch: branchFilter = '' } = req.query;
     const branch = shortText(branchFilter);
     if (!validDate(day) || day > today() || (branchFilter !== '' && !branch) ||
-      (shift !== '' && !shifts.includes(shift))) {
+      (shift !== '' && !validShiftName(shift))) {
       return res.status(400).json({ error: 'Choose valid attendance filters and a date up to today.' });
     }
     if (req.staffPermissions && branch !== req.attendanceBranch) {
@@ -1428,7 +1479,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
 
   router.post('/staff/attendance/:id/delete', requireAttendanceAccess, staffAction('removeAttendance'), async (req, res) => {
     const { day, shift } = req.body;
-    if (!mongoose.isObjectIdOrHexString(req.params.id) || !validDate(day) || !shifts.includes(shift)) return res.sendStatus(400);
+    if (!mongoose.isObjectIdOrHexString(req.params.id) || !validDate(day) || !validShiftName(shift)) return res.sendStatus(400);
     const entry = { branch: req.attendanceBranch, day, shift, source: 'manual' };
     const result = await Student.updateOne({ _id: req.params.id, attendance: { $elemMatch: entry } }, { $pull: { attendance: entry } });
     if (!result.modifiedCount) return res.status(409).json({ error: 'This manual attendance entry is no longer available.' });
@@ -1545,6 +1596,11 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         continue;
       }
       const { name, email, phone, contact, intakeBranch, details } = parsed;
+      const rawMode = typeof record?.paymentMode === 'string' ? record.paymentMode.trim() : '';
+      if (rawMode && !allowedPaymentModes.includes(rawMode)) {
+        skipped.push({ index, reason: 'Choose a valid mode of payment.' });
+        continue;
+      }
       if (await Student.exists({ email }).collation({ locale: 'en', strength: 2 })) {
         skipped.push({ index, reason: 'A student with this email already exists.' });
         continue;
@@ -1552,7 +1608,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
       try {
         const student = await Student.create({
           googleId: placeholderId(email), loginEmail: email, email, name,
-          ...(phone && { phone }), ...(intakeBranch && { intakeBranch }),
+          ...(phone && { phone }), ...(intakeBranch && { intakeBranch }), ...(rawMode && { paymentMode: rawMode }),
           ...contact, ...details,
         });
         const { googleId, loginEmail, photo, aadhaarPhoto, panPhoto, ...view } = student.toObject();
@@ -1674,7 +1730,8 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     }
     await Promise.all(updates);
 
-    const oldTimingKeys = shifts.map((shift) => shiftTimingKey(oldName, shift));
+    const branchShiftNames = effectiveShifts(oldDefaults);
+    const oldTimingKeys = branchShiftNames.map((shift) => shiftTimingKey(oldName, shift));
     const students = await Student.find({ $or: [
       { intakeBranch: oldName },
       { 'assignment.branch': oldName },
@@ -1706,11 +1763,9 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
           ? { ...entry, previous: { ...entry.previous, branch: newName } } : entry);
       }
       if (student.shiftTimings && typeof student.shiftTimings === 'object') {
-        for (const shift of shifts) {
-          const oldKey = shiftTimingKey(oldName, shift);
-          const timing = student.shiftTimings[oldKey];
-          if (timing?.branch === oldName) {
-            const newKey = shiftTimingKey(newName, shift);
+        for (const [oldKey, timing] of Object.entries(student.shiftTimings)) {
+          if (timing?.branch === oldName && timing?.shift) {
+            const newKey = shiftTimingKey(newName, timing.shift);
             set['shiftTimings.' + newKey] = { ...timing, branch: newName };
             if (newKey !== oldKey) unset['shiftTimings.' + oldKey] = 1;
           }
@@ -1735,7 +1790,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     }
     const name = shortText(req.body?.name);
     if (!name) return res.status(400).json({ error: 'Enter a branch admin name of up to 80 characters.' });
-    const { address = '', contactPerson = '', phone = '' } = req.body;
+    const { address = '', contactPerson = '', phone = '', mapsUrl = '' } = req.body;
     const mobile = normalizeIndianMobile(phone);
     if (typeof phone !== 'string' || (phone.trim() && !mobile)) {
       return res.status(400).json({ error: indianMobileMessage });
@@ -1743,6 +1798,10 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     if (typeof address !== 'string' || address.trim().length > 300 ||
         typeof contactPerson !== 'string' || contactPerson.trim().length > 80) {
       return res.status(400).json({ error: 'Check the address and contact name.' });
+    }
+    const cleanMapsUrl = typeof mapsUrl === 'string' ? mapsUrl.trim() : '';
+    if (typeof mapsUrl !== 'string' || !validMapsUrl(cleanMapsUrl)) {
+      return res.status(400).json({ error: 'Enter a valid Google Maps link (for example https://maps.app.goo.gl/... or https://www.google.com/maps/...).' });
     }
     let staffEmails;
     if (req.body.staff !== undefined) {
@@ -1760,7 +1819,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         }
       }
     }
-    const details = { name, address: address.trim(), contactPerson: contactPerson.trim(), phone: mobile };
+    const details = { name, address: address.trim(), contactPerson: contactPerson.trim(), phone: mobile, mapsUrl: cleanMapsUrl };
     if (req.path.endsWith('/edit')) {
       const previousName = shortText(req.body?.previousName) || name;
       const oldId = previousName.toLowerCase();
@@ -1811,7 +1870,8 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     if (await mongoose.model('FinanceAccount').exists({ branch: name })) {
       return res.status(409).json({ error: 'Reassign this branch’s payment accounts before deleting it.' });
     }
-    const timingKeys = shifts.map((shift) => shiftTimingKey(name, shift));
+    const branchDefaults = await BranchShiftDefault.find({ branch: name }).select('shift -_id').lean();
+    const timingKeys = effectiveShifts(branchDefaults).map((shift) => shiftTimingKey(name, shift));
     const linked = await Promise.all([
       Seat.exists({ branch: name }), BranchShiftDefault.exists({ branch: name }), CheckIn.exists({ branch: name }),
       mongoose.model('AttendanceStaff').exists({ branch: name }), mongoose.model('FinanceExpense').exists({ branch: name }),
@@ -1889,7 +1949,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const branches = req.isStaff ? [req.attendanceBranch] : branchDetails.map(({ name }) => name);
     res.json({
       students: scopedStudents.map((student) => sanitizeStaffStudentView(req, ownerStudentView(studentWithSeatFloor(student, floors)))),
-      shifts, today: day, collections: scopedCollections, shiftDefaults: scopedShiftDefaults, whatsapp,
+      shifts: effectiveShifts(scopedShiftDefaults), today: day, collections: scopedCollections, shiftDefaults: scopedShiftDefaults, whatsapp,
       branchDetails: scopedBranchDetails, branches,
       registration: registrationSettings(membershipSettings),
       renewalMonths: membershipSettings?.renewalMonths ?? defaultRenewalMonths,
@@ -1953,6 +2013,46 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     });
   });
 
+  async function renameShiftReferences(branchName, oldShift, newShift, session = null) {
+    const oldKey = shiftTimingKey(branchName, oldShift);
+    const newKey = shiftTimingKey(branchName, newShift);
+    const collation = { locale: 'en', strength: 2 };
+    const matched = await Student.find({
+      $or: [
+        { 'assignment.branch': branchName, 'assignment.shift': oldShift },
+        { 'attendance': { $elemMatch: { branch: branchName, shift: oldShift } } },
+        { 'paymentRequests.booking': { $elemMatch: { branch: branchName, shift: oldShift } } },
+        { [`shiftTimings.${oldKey}`]: { $exists: true } },
+      ],
+    }).collation(collation).select('assignment shiftTimings attendance paymentRequests').session(session).lean();
+    for (const student of matched) {
+      const set = {};
+      const unset = {};
+      if (student.assignment?.branch?.toLowerCase() === branchName.toLowerCase() && student.assignment?.shift === oldShift) {
+        set['assignment.shift'] = newShift;
+      }
+      if (student.shiftTimings && student.shiftTimings[oldKey]) {
+        set[`shiftTimings.${newKey}`] = { ...student.shiftTimings[oldKey], branch: branchName, shift: newShift };
+        if (newKey !== oldKey) unset[`shiftTimings.${oldKey}`] = 1;
+      }
+      if (Array.isArray(student.attendance) && student.attendance.some((a) => a.branch?.toLowerCase() === branchName.toLowerCase() && a.shift === oldShift)) {
+        set.attendance = student.attendance.map((a) =>
+          a.branch?.toLowerCase() === branchName.toLowerCase() && a.shift === oldShift ? { ...a, shift: newShift } : a);
+      }
+      if (Array.isArray(student.paymentRequests) && student.paymentRequests.some((r) => r.booking?.branch?.toLowerCase() === branchName.toLowerCase() && r.booking?.shift === oldShift)) {
+        set.paymentRequests = student.paymentRequests.map((r) =>
+          r.booking?.branch?.toLowerCase() === branchName.toLowerCase() && r.booking?.shift === oldShift
+            ? { ...r, booking: { ...r.booking, shift: newShift } } : r);
+      }
+      if (Object.keys(set).length || Object.keys(unset).length) {
+        const update = {};
+        if (Object.keys(set).length) update.$set = set;
+        if (Object.keys(unset).length) update.$unset = unset;
+        await Student.updateOne({ _id: student._id }, update, { session });
+      }
+    }
+  }
+
   router.post('/owner/branch-shift-defaults', requireAccess('shiftSettings'), async (req, res) => {
     if (req.isStaff && req.body?.branch && !inStaffBranch(req, shortText(req.body.branch))) {
       return res.status(403).json({ error: 'You can only update shift defaults for your assigned branch admin.' });
@@ -1960,45 +2060,110 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     if (req.isStaff && req.body?.allBranches === true) {
       return res.status(403).json({ error: 'You can only update shift defaults for your assigned branch admin.' });
     }
-    const { shift, start, end, feeAmount } = req.body ?? {};
+    const { start, end, feeAmount } = req.body ?? {};
+    const shift = typeof req.body?.shift === 'string' ? req.body.shift.trim() : '';
+    const previousShift = typeof req.body?.previousShift === 'string' ? req.body.previousShift.trim() : '';
+    const renaming = Boolean(previousShift && previousShift !== shift);
     const allBranches = req.body?.allBranches === true;
     const branch = shortText(req.body?.branch);
     const hasFee = feeAmount !== undefined && String(feeAmount).trim() !== '';
     const feePaise = hasFee ? paymentAmount(feeAmount) : undefined;
-    const fullDay = shift === shifts.at(-1);
-    if ((!allBranches && !branch) || !shifts.includes(shift) || (hasFee && !feePaise) ||
+    const fullDay = shift === fullDayShift;
+    if ((!allBranches && !branch) || !validShiftName(shift) || (hasFee && !feePaise) ||
         (!fullDay && (!validTime(start) || !validTime(end) || start === end))) {
-      return res.status(400).json({ error: 'Choose a branch admin, shift and distinct shift times.' });
+      return res.status(400).json({ error: 'Enter a valid shift name (up to 60 characters), branch admin, and distinct shift times.' });
     }
     const selected = allBranches ? await branchNames() : [await findBranch(branch)].filter(Boolean);
     if (!selected.length) return res.status(404).json({ error: 'Choose a configured branch admin.' });
-    const settings = new Map(selected.map((branch) => [shiftTimingKey(branch, shift),
-      { branch, shift, ...(feePaise !== undefined ? { feePaise } : {}), ...(fullDay ? {} : { start, end }) },
+    if (renaming) {
+      for (const b of selected) {
+        const duplicate = await BranchShiftDefault.exists({ _id: shiftTimingKey(b, shift) });
+        if (duplicate) {
+          return res.status(409).json({ error: `A shift named "${shift}" already exists in ${b}.` });
+        }
+      }
+    }
+    const settings = new Map(selected.map((branchName) => [shiftTimingKey(branchName, shift),
+      { branch: branchName, shift, ...(feePaise !== undefined ? { feePaise } : {}), ...(fullDay ? {} : { start, end }) },
     ]));
+    const removedIds = [];
     const conflict = await updateBookingSchedule(selected, async (session) => {
       for (const [key, values] of settings) {
         if (fullDay) continue;
         const configuredBranch = values.branch;
         const defaults = await branchTimings(configuredBranch, session);
-        const previous = defaults.get(key);
-        if (previous?.start === start && previous?.end === end) continue;
+        const lookupKey = renaming ? shiftTimingKey(configuredBranch, previousShift) : key;
+        const previous = defaults.get(lookupKey);
+        if (!renaming && previous?.start === start && previous?.end === end) continue;
         const yesterday = new Date(Date.parse(today()) - dayMs).toISOString().slice(0, 10);
         const floors = await branchSeatFloors(configuredBranch, session);
         const records = await seatAssignments(configuredBranch, session).where('assignment.validUntil').gte(yesterday);
         const bookings = records.map((student) => studentWithSeatFloor(student, floors));
-        const affected = bookings.filter(({ assignment, shiftTimings }) => assignment.shift === shift && !shiftTimings?.[key]);
-        const updatedDefaults = new Map(defaults).set(key, values);
+        const matchShift = renaming ? previousShift : shift;
+        const affected = bookings.filter(({ assignment, shiftTimings }) => assignment.shift === matchShift && !shiftTimings?.[lookupKey]);
+        const updatedDefaults = new Map(defaults);
+        if (renaming) updatedDefaults.delete(lookupKey);
+        updatedDefaults.set(key, values);
         if (affected.some((booking) => createsBookingConflict(booking, bookings, defaults, updatedDefaults, values))) {
           return configuredBranch;
         }
       }
-      await BranchShiftDefault.bulkWrite([...settings].map(([_id, values]) => ({
-        updateOne: { filter: { _id }, update: { $set: values }, upsert: true },
-      })), { session });
+      if (renaming) {
+        for (const [newId, values] of settings) {
+          const oldId = shiftTimingKey(values.branch, previousShift);
+          removedIds.push(oldId);
+          await BranchShiftDefault.deleteOne({ _id: oldId }, { session });
+          await BranchShiftDefault.updateOne({ _id: newId }, { $set: values }, { upsert: true, session });
+          await renameShiftReferences(values.branch, previousShift, shift, session);
+        }
+      } else {
+        await BranchShiftDefault.bulkWrite([...settings].map(([_id, values]) => ({
+          updateOne: { filter: { _id }, update: { $set: values }, upsert: true },
+        })), { session });
+      }
     });
     if (conflict) return res.status(409).json({ error: `These hours would overlap bookings for the same seat in ${conflict}.` });
     const saved = [...settings].map(([_id, values]) => ({ _id, ...values }));
-    res.json(allBranches ? { settings: saved } : { setting: saved[0] });
+    res.json({
+      ...(allBranches ? { settings: saved } : { setting: saved[0] }),
+      ...(renaming ? { previousShift, removedIds } : {}),
+    });
+  });
+
+  router.post('/owner/branch-shift-defaults/delete', requireAccess('shiftSettings'), async (req, res) => {
+    if (req.isStaff && req.body?.branch && !inStaffBranch(req, shortText(req.body.branch))) {
+      return res.status(403).json({ error: 'You can only delete shift defaults for your assigned branch admin.' });
+    }
+    if (req.isStaff && req.body?.allBranches === true) {
+      return res.status(403).json({ error: 'You can only delete shift defaults for your assigned branch admin.' });
+    }
+    const shift = typeof req.body?.shift === 'string' ? req.body.shift.trim() : '';
+    const allBranches = req.body?.allBranches === true;
+    const force = req.body?.force === true;
+    const branch = shortText(req.body?.branch);
+    if ((!allBranches && !branch) || !validShiftName(shift)) {
+      return res.status(400).json({ error: 'Choose a valid branch admin and shift to delete.' });
+    }
+    const selected = allBranches ? await branchNames() : [await findBranch(branch)].filter(Boolean);
+    if (!selected.length) return res.status(404).json({ error: 'Choose a configured branch admin.' });
+    const currentDay = today();
+    if (!force) {
+      const activeCount = await Student.countDocuments({
+        'assignment.branch': { $in: selected },
+        'assignment.shift': shift,
+        'assignment.state': { $ne: 'vacated' },
+        'assignment.validUntil': { $gte: currentDay },
+      }).collation({ locale: 'en', strength: 2 });
+      if (activeCount > 0) {
+        return res.status(409).json({
+          error: `${activeCount} active ${activeCount === 1 ? 'booking uses' : 'bookings use'} "${shift}". Delete anyway?`,
+          activeCount,
+        });
+      }
+    }
+    const ids = selected.map((b) => shiftTimingKey(b, shift));
+    await BranchShiftDefault.deleteMany({ _id: { $in: ids } });
+    res.json({ deletedIds: ids, shift });
   });
 
   router.post('/owner/students/:id/shift-timing', requireAccess('editStudent'), async (req, res) => {
@@ -2007,7 +2172,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const branch = shortText(req.body?.branch);
     const { shift, start, end } = req.body ?? {};
     const reset = req.body?.reset === true || req.body?.reset === 'true';
-    if (!branch || !shifts.slice(0, -1).includes(shift) || (!reset && (!validTime(start) || !validTime(end) || start === end))) {
+    if (!branch || !validShiftName(shift) || shift === fullDayShift || (!reset && (!validTime(start) || !validTime(end) || start === end))) {
       return res.status(400).json({ error: 'Choose a branch admin and shift with different start and end times.' });
     }
     const collation = { locale: 'en', strength: 2 };
@@ -2075,8 +2240,17 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const unset = {};
     const docError = applyDocumentUpdates(req.body, set, unset);
     if (docError) return res.status(400).json({ error: docError });
+    if (req.body?.photo !== undefined) {
+      if (req.body.photo === null) {
+        unset.photo = 1;
+      } else if (!validPhoto(req.body.photo)) {
+        return res.status(400).json({ error: 'Choose a JPEG or PNG student photo up to 512 KB.' });
+      } else {
+        set.photo = req.body.photo;
+      }
+    }
     if (!Object.keys(set).length && !Object.keys(unset).length) {
-      return res.status(400).json({ error: 'Upload or remove an Aadhaar or PAN card photo.' });
+      return res.status(400).json({ error: 'Upload or remove a student, Aadhaar, or PAN card photo.' });
     }
     const update = { ...(Object.keys(set).length && { $set: set }), ...(Object.keys(unset).length && { $unset: unset }) };
     const student = await Student.findByIdAndUpdate(req.params.id, update, { returnDocument: 'after' })
@@ -2088,7 +2262,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
   router.post('/owner/students/:id/edit', requireAccess('editStudent'), async (req, res) => {
     if (!await requireStaffStudentBranch(req, res, req.params.id)) return;
     if (!mongoose.isObjectIdOrHexString(req.params.id)) return res.status(404).json({ error: 'Student not found.' });
-    const current = await Student.findById(req.params.id).select('googleId email loginEmail').lean();
+    const current = await Student.findById(req.params.id).select('googleId email loginEmail assignment').lean();
     if (!current) return res.status(404).json({ error: 'Student not found.' });
     const body = req.body ?? {};
     const name = shortText(body.name);
@@ -2142,13 +2316,33 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
       if (address) set.address = address;
       else unset.address = 1;
     }
+    if (body.paymentMode !== undefined) {
+      if (typeof body.paymentMode !== 'string') return res.status(400).json({ error: 'Choose a valid mode of payment.' });
+      const mode = body.paymentMode.trim();
+      if (mode) {
+        if (!allowedPaymentModes.includes(mode)) return res.status(400).json({ error: 'Choose a valid mode of payment.' });
+        set.paymentMode = mode;
+      } else {
+        unset.paymentMode = 1;
+      }
+    }
     if (body.intakeBranch !== undefined) {
       if (typeof body.intakeBranch !== 'string') return res.status(400).json({ error: 'Choose a listed branch admin.' });
       const requestedBranch = body.intakeBranch.trim();
       if (requestedBranch) {
         const found = await findBranch(shortText(requestedBranch) || '');
         if (!found) return res.status(400).json({ error: 'Choose a listed branch admin.' });
+        if (current.assignment && current.assignment.state !== 'vacated' && current.assignment.branch &&
+            current.assignment.branch.toLowerCase() !== found.toLowerCase()) {
+          return res.status(409).json({
+            error: `This student currently has a seat in ${current.assignment.branch}. Vacate that seat before changing branch.`,
+          });
+        }
         set.intakeBranch = found;
+      } else if (current.assignment && current.assignment.state !== 'vacated' && current.assignment.branch) {
+        return res.status(409).json({
+          error: `This student currently has a seat in ${current.assignment.branch}. Vacate that seat before changing branch.`,
+        });
       } else {
         unset.intakeBranch = 1;
       }
@@ -2188,7 +2382,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const branchName = shortText(req.body?.branch);
     const seatLabel = shortText(req.body?.seat);
     const requestedFloor = shortText(req.body?.floor);
-    if (!branchName || !seatLabel || (req.body?.floor !== undefined && !requestedFloor) || !shifts.includes(shift) || !validDate(validFrom) ||
+    if (!branchName || !seatLabel || (req.body?.floor !== undefined && !requestedFloor) || !validShiftName(shift) || !validDate(validFrom) ||
         !validDate(validUntil) || validFrom > validUntil) {
       return res.status(400).json({ error: 'Enter a branch admin, seat, shift and valid membership dates.' });
     }
@@ -2224,8 +2418,14 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         }
         const { branch, floor, seat, type = 'fixed' } = selection.seat;
         if (type === 'floating' && days !== 1) return { status: 400, error: 'Floating seats can be booked for one date.' };
-        const current = await Student.findOne(filter).select('assignment shiftTimings payments membershipVerification updatedAt').session(session).lean();
+        const current = await Student.findOne(filter).select('intakeBranch assignment shiftTimings payments membershipVerification updatedAt').session(session).lean();
         if (!current) return {};
+        if (current.intakeBranch && current.intakeBranch.toLowerCase() !== branch.toLowerCase()) {
+          return {
+            status: 409,
+            error: `This student belongs to ${current.intakeBranch} branch and cannot be assigned a seat in ${branch}.`,
+          };
+        }
         const previous = await resolveSeatFloor(current.assignment);
         if (previous && previous.state !== 'vacated' && !sameSeat(previous, { branch, floor, seat })) {
           return {
@@ -2246,9 +2446,11 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         }
         const assignment = { branch, floor, shift, seat, validFrom, validUntil,
           feePaise: feePaise ?? current.assignment?.feePaise, type, state };
-        const occupiedShifts = shift === fullDayShift ? shifts.slice(0, -1) : [shift];
         const key = seatKey(branch, floor, seat);
         const defaults = await branchTimings(branch, session);
+        const occupiedShifts = shift === fullDayShift
+          ? effectiveShifts([...defaults.values()]).filter((s) => s !== fullDayShift)
+          : [shift];
         const requestedStart = req.body?.shiftStart;
         const requestedEnd = req.body?.shiftEnd;
         const hasRequestedTiming = shift !== fullDayShift && validTime(requestedStart) && validTime(requestedEnd) && requestedStart !== requestedEnd;
@@ -2272,7 +2474,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         const kind = assignmentChange(previous, assignment, req.body?.intent === 'renew');
         const editingSameTermDates = req.body?.intent !== 'renew' && previous && previous.state !== 'vacated' &&
           sameSeat(previous, assignment) && (previous.validFrom !== validFrom || previous.validUntil !== validUntil);
-        const setFields = { assignment, seatSlots, ...(savedTiming && { ['shiftTimings.' + timingKey]: savedTiming }) };
+        const setFields = { assignment, seatSlots, ...(!current.intakeBranch && { intakeBranch: branch }), ...(savedTiming && { ['shiftTimings.' + timingKey]: savedTiming }) };
         const updateOptions = { returnDocument: 'after', session };
         if (editingSameTermDates) {
           const hasMatchingReceipt = (current.payments ?? []).some((receipt) =>
@@ -2389,13 +2591,15 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
         ...sanitizeStaffStudentView(req, ownerStudentView(student)),
         bookingTiming: student.assignment ? assignmentTiming(student, defaults) : null,
       })),
-      shifts, shiftDefaults: scopedSettings, today: today(), independentSeatLabels: true, seatLayoutVersion: 4,
+      shifts: effectiveShifts(scopedSettings), shiftDefaults: scopedSettings, today: today(), independentSeatLabels: true, seatLayoutVersion: 4,
     });
   });
 
   router.post(['/owner/seats', '/staff/seats/create'], requireAccess('addSeat'), async (req, res) => {
     let branch = shortText(req.body?.branch);
-    if (req.staffPermissions && (!req.attendanceBranch || !req.staffPermissions.includes('addSeat') || !inStaffBranch(req, branch))) return res.sendStatus(403);
+    if (req.staffPermissions && (!req.attendanceBranch || !req.staffPermissions.includes('addSeat') || !inStaffBranch(req, branch))) {
+      return res.status(403).json({ error: 'You do not have permission to create seats for this branch.' });
+    }
     let floor = shortText(req.body?.floor);
     if (!floor && branch) {
       const branchSeat = await Seat.findOne({ branch }).collation({ locale: 'en', strength: 2 }).select('floor').lean();
@@ -2612,6 +2816,47 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     res.json({ student: await ownerStudentWithSeatFloor(student), receipt: student.payments.find(({ _id }) => _id.equals(receiptId)) });
   });
 
+  router.post('/owner/students/:id/payments/:receiptId/hide-finance', requireAccess('voidPayments'), async (req, res) => {
+    if (!await requireStaffStudentBranch(req, res, req.params.id)) return;
+    const { id, receiptId } = req.params;
+    const { date, amountPaise } = req.body ?? {};
+    if (!mongoose.isObjectIdOrHexString(id) || !mongoose.isObjectIdOrHexString(receiptId) ||
+      !validDate(date) || !Number.isSafeInteger(amountPaise) || amountPaise <= 0) {
+      return res.status(400).json({ error: 'Open the payment from the Finance report and try again.' });
+    }
+    const student = await Student.findOneAndUpdate({
+      _id: id,
+      'paymentRequests._id': { $ne: receiptId },
+      payments: { $elemMatch: { _id: receiptId, date, amountPaise, upiReference: { $in: [null, ''] }, voidedAt: null, hiddenFromFinanceAt: null } },
+    }, { $set: { 'payments.$[receipt].hiddenFromFinanceAt': new Date() } }, {
+      arrayFilters: [{ 'receipt._id': new mongoose.Types.ObjectId(receiptId) }],
+      returnDocument: 'after',
+    }).select(ownerFields).lean();
+    if (!student) {
+      return res.status(409).json({ error: 'This payment changed, was already removed from Finance, or was verified through a payment request.' });
+    }
+    res.json({ student: await ownerStudentWithSeatFloor(student), receipt: student.payments.find(({ _id }) => _id.equals(receiptId)) });
+  });
+
+  router.post('/owner/students/:id/payments/:receiptId/restore-finance', requireAccess('voidPayments'), async (req, res) => {
+    if (!await requireStaffStudentBranch(req, res, req.params.id)) return;
+    const { id, receiptId } = req.params;
+    if (!mongoose.isObjectIdOrHexString(id) || !mongoose.isObjectIdOrHexString(receiptId)) {
+      return res.status(400).json({ error: 'Invalid payment reference.' });
+    }
+    const student = await Student.findOneAndUpdate({
+      _id: id,
+      payments: { $elemMatch: { _id: receiptId, voidedAt: null, hiddenFromFinanceAt: { $ne: null } } },
+    }, { $unset: { 'payments.$[receipt].hiddenFromFinanceAt': 1 } }, {
+      arrayFilters: [{ 'receipt._id': new mongoose.Types.ObjectId(receiptId) }],
+      returnDocument: 'after',
+    }).select(ownerFields).lean();
+    if (!student) {
+      return res.status(409).json({ error: 'This payment is already visible in Finance or was voided.' });
+    }
+    res.json({ student: await ownerStudentWithSeatFloor(student), receipt: student.payments.find(({ _id }) => _id.equals(receiptId)) });
+  });
+
   router.post('/owner/students/:id/payment', requireAccess('collectFees'), async (req, res) => {
     if (!await requireStaffStudentBranch(req, res, req.params.id)) return;
     const { amount, date, method, accountId } = req.body ?? {};
@@ -2657,7 +2902,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     ]);
     if (!student) return res.sendStatus(404);
     const branchName = student.assignment?.branch || '';
-    const [phone, branchDetails, accounts] = await Promise.all([
+    const [accounts, phone, branchDetails] = await Promise.all([
       branchName && inStaffBranch(req, branchName) ? paymentAccountOptions(branchName) : [],
       student.phone || studentPhone(student.googleId),
       branchName ? Branch.findById(branchName.toLowerCase()).select('name address phone contactPerson -_id').lean() : null,
@@ -2837,7 +3082,7 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
       return res.status(403).json({ error: 'You can only generate check-in codes for your assigned branch admin.' });
     }
     const { shift } = req.body ?? {};
-    if (!branch || !shifts.includes(shift)) return res.status(400).json({ error: 'Choose a branch admin and shift.' });
+    if (!branch || !validShiftName(shift)) return res.status(400).json({ error: 'Choose a branch admin and shift.' });
     const code = randomBytes(24).toString('base64url');
     const expiresAt = Date.now() + checkInLifetime;
     await CheckIn.create({ _id: codeKey(code), branch, shift, expiresAt: new Date(expiresAt) });

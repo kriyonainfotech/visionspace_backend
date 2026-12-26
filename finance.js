@@ -218,10 +218,10 @@ const recordId = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 
 export async function financePayments(Student, dateRange) {
   const payments = await Student.aggregate([
-    { $match: { payments: { $elemMatch: { date: dateRange, amountPaise: { $gt: 0 }, voidedAt: null } } } },
+    { $match: { payments: { $elemMatch: { date: dateRange, amountPaise: { $gt: 0 }, voidedAt: null, hiddenFromFinanceAt: null } } } },
     { $project: { name: 1, assignment: 1, paymentRequests: { _id: 1, booking: 1 }, payments: 1 } },
     { $unwind: '$payments' },
-    { $match: { 'payments.date': dateRange, 'payments.amountPaise': { $gt: 0 }, 'payments.voidedAt': null } },
+    { $match: { 'payments.date': dateRange, 'payments.amountPaise': { $gt: 0 }, 'payments.voidedAt': null, 'payments.hiddenFromFinanceAt': null } },
     { $project: { name: 1, assignment: 1, paymentRequests: 1, payment: '$payments' } },
   ]);
   return payments.map(paymentEntry);
@@ -233,9 +233,9 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     const queries = [
       accountCatalog(branches, session),
       Student.aggregate([
-        { $match: { payments: { $elemMatch: { voidedAt: null, amountPaise: { $gt: 0 } } } } },
+        { $match: { payments: { $elemMatch: { voidedAt: null, hiddenFromFinanceAt: null, amountPaise: { $gt: 0 } } } } },
         { $unwind: '$payments' },
-        { $match: { 'payments.voidedAt': null, 'payments.amountPaise': { $gt: 0 } } },
+        { $match: { 'payments.voidedAt': null, 'payments.hiddenFromFinanceAt': null, 'payments.amountPaise': { $gt: 0 } } },
         { $set: { bookingBranch: { $first: { $map: {
           input: { $filter: { input: { $ifNull: ['$paymentRequests', []] }, as: 'request',
             cond: { $eq: ['$$request._id', '$payments._id'] } } },
@@ -342,6 +342,79 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     res.json(result);
   });
 
+  router.post('/owner/finance/transfers/:id/edit', requireAccess('transferFunds'), async (req, res) => {
+    const id = req.params.id;
+    const { sourceId, sourceBranch = '', destinationId, branch, amount, date } = req.body ?? {};
+    const amountPaise = paymentAmount(amount);
+    if (typeof id !== 'string' || !recordId.test(id) || !amountPaise ||
+        typeof sourceId !== 'string' || !cleanLabel(sourceBranch) ||
+        typeof destinationId !== 'string' || sourceId === destinationId || !cleanLabel(branch) ||
+        (date !== undefined && !validDate(date))) {
+      return res.status(400).json({ error: 'Choose source and destination branches, both accounts, a valid date, and a positive amount.' });
+    }
+    if (req.isStaff && (!req.attendanceBranch || !sameBranch(sourceBranch, req.attendanceBranch))) {
+      return res.status(403).json({ error: 'You can only transfer from your assigned branch.' });
+    }
+    const existingPeek = await Transfer.findById(id).lean();
+    if (!existingPeek) return res.status(404).json({ error: 'Transfer entry not found.' });
+    if (req.isStaff && (!req.attendanceBranch || !sameBranch(existingPeek.sourceBranch, req.attendanceBranch))) {
+      return res.status(403).json({ error: 'You can only edit transfers from your assigned branch.' });
+    }
+    const lockKeys = [...new Set([existingPeek.sourceId, existingPeek.destinationId, sourceId, destinationId])].sort();
+    const result = await serializeUpdates(TransferRevision, lockKeys, async (session) => {
+      const existing = await Transfer.findById(id).session(session).lean();
+      if (!existing) return { status: 404, error: 'Transfer entry not found.' };
+      if (req.isStaff && (!req.attendanceBranch || !sameBranch(existing.sourceBranch, req.attendanceBranch))) {
+        return { status: 403, error: 'You can only edit transfers from your assigned branch.' };
+      }
+      const accounts = await accountBalances([existing.sourceBranch, existing.branch, sourceBranch, branch].filter(Boolean), session);
+      const source = accounts.find((account) => account.id === sourceId && !account.archived);
+      const destination = accounts.find((account) => account.id === destinationId && !account.archived);
+      if (!source || !sameBranch(source.branch, sourceBranch) || !await findBranch(sourceBranch)) {
+        return { status: 409, error: 'Choose an active account belonging to the selected source branch.' };
+      }
+      if (!destination || !sameBranch(destination.branch, branch) || !await findBranch(branch)) {
+        return { status: 409, error: 'Choose an active account belonging to the selected destination branch.' };
+      }
+      // Adjust source balance by reversing the existing transfer's effect before checking the new amount.
+      let availablePaise = source.balancePaise;
+      if (existing.sourceId === sourceId) availablePaise += existing.amountPaise;
+      if (existing.destinationId === sourceId) availablePaise -= existing.amountPaise;
+      if (amountPaise > availablePaise) {
+        return { status: 409, error: 'Insufficient balance in the source account.' };
+      }
+      await Transfer.findByIdAndUpdate(id, {
+        $set: {
+          sourceId, sourceName: source.name, sourceBranch: source.branch,
+          destinationId, destinationName: destination.name,
+          branch: destination.branch, amountPaise, date: date || existing.date,
+        },
+      }, { session });
+      return { saved: true };
+    });
+    if (result.error) return res.status(result.status || 409).json({ error: result.error });
+    res.json(result);
+  });
+
+  router.post('/owner/finance/transfers/:id/delete', requireAccess('transferFunds'), async (req, res) => {
+    const id = req.params.id;
+    if (typeof id !== 'string' || !recordId.test(id)) {
+      return res.status(404).json({ error: 'Transfer entry not found.' });
+    }
+    const existing = await Transfer.findById(id).lean();
+    if (!existing) return res.status(404).json({ error: 'Transfer entry not found.' });
+    if (req.isStaff && (!req.attendanceBranch || !sameBranch(existing.sourceBranch, req.attendanceBranch))) {
+      return res.status(403).json({ error: 'You can only delete transfers from your assigned branch.' });
+    }
+    const result = await serializeUpdates(TransferRevision, [existing.sourceId, existing.destinationId].sort(), async (session) => {
+      const removed = await Transfer.findByIdAndDelete(id).session(session).lean();
+      if (!removed) return { status: 404, error: 'Transfer entry not found.' };
+      return { removed: true, id };
+    });
+    if (result.error) return res.status(result.status || 409).json({ error: result.error });
+    res.json(result);
+  });
+
   async function setAccountBranch(req, details, saved) {
     const branch = req.body.branch ?? saved?.branch ?? req.attendanceBranch ?? '';
     if (typeof branch !== 'string' || (req.isStaff && !sameBranch(branch, req.attendanceBranch))) return false;
@@ -434,6 +507,63 @@ export function registerFinance(router, ownerOnly, { branchNames, findBranch, St
     const saved = await FinanceCategory.findOneAndUpdate({ _id: key }, { $setOnInsert: { name } },
       { upsert: true, returnDocument: 'after' }).lean();
     res.json({ category: categories.find((category) => labelKey(category) === key) ?? saved.name });
+  });
+
+  router.get('/owner/finance/hidden', requireAccess('voidPayments'), async (req, res) => {
+    if (req.isStaff && !req.attendanceBranch) return res.sendStatus(403);
+    const payments = await Student.aggregate([
+      { $match: { payments: { $elemMatch: { amountPaise: { $gt: 0 }, voidedAt: null, hiddenFromFinanceAt: { $ne: null } } } } },
+      { $project: { name: 1, assignment: 1, paymentRequests: { _id: 1, booking: 1 }, payments: 1 } },
+      { $unwind: '$payments' },
+      { $match: { 'payments.amountPaise': { $gt: 0 }, 'payments.voidedAt': null, 'payments.hiddenFromFinanceAt': { $ne: null } } },
+      { $project: { name: 1, assignment: 1, paymentRequests: 1, payment: '$payments' } },
+    ]);
+    const entries = payments.map(paymentEntry)
+      .filter((entry) => !req.isStaff || sameBranch(entry.branch, req.attendanceBranch))
+      .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    res.json({ entries });
+  });
+
+  router.get('/owner/finance/all', requireAccess('finance', 'revenue'), async (req, res) => {
+    if (req.isStaff && !req.attendanceBranch) return res.sendStatus(403);
+    const { start, end } = req.query;
+    const dateRange = {};
+    if (typeof start === 'string' && start) {
+      if (!validDate(start)) return res.status(400).json({ error: 'Choose a valid start date.' });
+      dateRange.$gte = start;
+    }
+    if (typeof end === 'string' && end) {
+      if (!validDate(end)) return res.status(400).json({ error: 'Choose a valid end date.' });
+      dateRange.$lte = end;
+    }
+    const rangeFilter = Object.keys(dateRange).length ? dateRange : { $gte: '1970-01-01', $lte: '9999-12-31' };
+    const [payments, expenses, seatBranches, expenseBranches] = await Promise.all([
+      financePayments(Student, rangeFilter),
+      Expense.find({ date: rangeFilter, voidedAt: null }).lean(),
+      branchNames(),
+      Expense.distinct('branch', { voidedAt: null }),
+    ]);
+    const accounts = await accountCatalog([...seatBranches, ...expenseBranches, ...payments.map(({ branch }) => branch)]);
+    const balances = await accountBalances(accounts.map(({ branch }) => branch));
+    const scopedAccounts = accounts
+      .filter((acc) => !req.isStaff || sameBranch(acc.branch, req.attendanceBranch))
+      .map((acc) => ({ ...acc, balancePaise: balances.get(acc.id) ?? acc.openingPaise }));
+    const scopedPayments = payments
+      .filter((entry) => !req.isStaff || sameBranch(entry.branch, req.attendanceBranch))
+      .map((entry) => {
+        const account = accountForEntry(accounts, entry);
+        return { ...entry, accountName: account?.name ?? entry.accountName ?? '' };
+      })
+      .sort((a, b) => b.date.localeCompare(a.date));
+    const scopedExpenses = expenses
+      .map(expenseEntry)
+      .filter((entry) => !req.isStaff || sameBranch(entry.branch, req.attendanceBranch))
+      .map((entry) => {
+        const account = accountForEntry(accounts, entry);
+        return { ...entry, accountName: account?.name ?? entry.accountName ?? '' };
+      })
+      .sort((a, b) => b.date.localeCompare(a.date));
+    res.json({ payments: scopedPayments, expenses: scopedExpenses, accounts: scopedAccounts });
   });
 
   router.get('/owner/finance', requireAccess('finance', 'revenue'), async (req, res) => {

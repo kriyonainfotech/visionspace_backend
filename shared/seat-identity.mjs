@@ -36,7 +36,7 @@ export function seatKey(branch, floor, seat) {
 }
 
 export function seatMapPosition({ seat, row, column }) {
-  const inferred = /^([a-z])-?([1-9]|1\d|2[0-4])$/i.exec(seat);
+  const inferred = /^([a-z])-?(0?[1-9]|1\d|2[0-4])$/i.exec(seat);
   const mapRow = row ? mapRowCode(row) : inferred?.[1].toUpperCase();
   const mapColumn = column ?? Number(inferred?.[2]);
   return mapRow && mapColumn ? { row: mapRow, column: mapColumn } : null;

@@ -218,12 +218,18 @@ export function registerAuth(app) {
 
   function requireAccess(...required) {
     return async (req, res, next) => {
-      const ownerSession = await readSession(req, 'superadmin');
-      if (ownerSession) {
-        req.identity = ownerSession;
-        req.isOwner = true;
-        req.isStaff = false;
-        return next();
+      const requestedPortal = req.get('X-Vision-Portal');
+      if (requestedPortal !== 'staff') {
+        const ownerSession = await readSession(req, 'superadmin');
+        if (ownerSession) {
+          req.identity = ownerSession;
+          req.isOwner = true;
+          req.isStaff = false;
+          return next();
+        }
+      }
+      if (requestedPortal === 'superadmin') {
+        return res.status(401).json({ error: 'Sign in to continue.' });
       }
       const staff = await readStaff(req);
       if (!staff) return res.status(401).json({ error: 'Sign in to continue.' });
