@@ -1867,12 +1867,11 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     const name = shortText(req.body?.name);
     const force = req.body?.force === true;
     if (!name) return res.status(400).json({ error: 'Choose a branch admin.' });
-    if (await mongoose.model('FinanceAccount').exists({ branch: name })) {
-      return res.status(409).json({ error: 'Reassign this branch’s payment accounts before deleting it.' });
-    }
+    const activeAccountsFilter = { branch: name, archivedAt: null };
     const branchDefaults = await BranchShiftDefault.find({ branch: name }).select('shift -_id').lean();
     const timingKeys = effectiveShifts(branchDefaults).map((shift) => shiftTimingKey(name, shift));
     const linked = await Promise.all([
+      mongoose.model('FinanceAccount').exists(activeAccountsFilter),
       Seat.exists({ branch: name }), BranchShiftDefault.exists({ branch: name }), CheckIn.exists({ branch: name }),
       mongoose.model('AttendanceStaff').exists({ branch: name }), mongoose.model('FinanceExpense').exists({ branch: name }),
       Student.exists({ $or: [
@@ -1882,13 +1881,14 @@ export function registerStudentPortal(router, requireRole, origin, requireAttend
     ]);
     if (linked.some(Boolean) && !force) {
       return res.status(409).json({
-        error: 'This branch admin is linked to seats, management, settings or activity records.',
+        error: 'This branch admin is linked to seats, management, payment accounts, settings or activity records.',
         hasLinks: true,
       });
     }
     if (force) {
       const unsetTimings = Object.fromEntries(timingKeys.map((key) => ['shiftTimings.' + key, 1]));
       await Promise.all([
+        mongoose.model('FinanceAccount').updateMany(activeAccountsFilter, { $set: { archivedAt: new Date() }, $unset: { nameKey: 1 } }),
         Seat.deleteMany({ branch: name }),
         BranchShiftDefault.deleteMany({ branch: name }),
         CheckIn.deleteMany({ branch: name }),
